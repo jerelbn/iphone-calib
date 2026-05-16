@@ -1,0 +1,57 @@
+name: iphone-calib
+options:
+  bundleIdPrefix: com.calibration
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  xcodeVersion: "15"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    ENABLE_BITCODE: NO
+    ONLY_ACTIVE_ARCH: YES
+
+targets:
+  iphone-calib:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: iphone-calib
+        type: group
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.calibration.iphone-calib
+        INFOPLIST_FILE: iphone-calib/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: iphone-calib/iphone-calib-Bridging-Header.h
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        CLANG_CXX_LIBRARY: libc++
+        GCC_ENABLE_CPP_EXCEPTIONS: YES
+        GCC_ENABLE_CPP_RTTI: YES
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/Eigen
+        FRAMEWORK_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/Frameworks
+        # opencv2.framework is a device-only arm64 binary (no simulator slice).
+        # Excluding arm64 from simulator builds prevents the linker conflict on
+        # Apple Silicon Macs. This app requires real hardware anyway (camera/LiDAR/IMU).
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: arm64
+        OTHER_SWIFT_FLAGS: $(inherited)
+        OTHER_CPLUSPLUSFLAGS: $(inherited)
+        GCC_OPTIMIZATION_LEVEL: s
+        SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+    dependencies:
+      # OpenCV prebuilt framework — downloaded by setup.sh into Frameworks/
+      - framework: Frameworks/opencv2.framework
+        embed: true
+      - sdk: ARKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreMotion.framework
+      - sdk: SceneKit.framework
+      - sdk: Metal.framework
+      - sdk: Accelerate.framework

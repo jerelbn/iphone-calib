@@ -1,0 +1,70 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// ---------------------------------------------------------------------------
+// IMU sample (Obj-C mirror of the Swift IMUSample struct)
+// ---------------------------------------------------------------------------
+@interface IMUSampleObjC : NSObject
+@property (nonatomic, assign) double timestamp;
+@property (nonatomic, assign) double gyrX, gyrY, gyrZ;    ///< rad/s
+@property (nonatomic, assign) double accX, accY, accZ;    ///< m/s²
+@end
+
+// ---------------------------------------------------------------------------
+// Calibration result
+// ---------------------------------------------------------------------------
+@interface IMUExtrinsicsResult : NSObject
+
+/// 3×3 rotation matrix R_cam2imu:  v_imu = R_cam2imu * v_cam
+@property (nonatomic, strong) NSArray<NSArray<NSNumber *> *> *rotation;
+
+/// 3×1 translation (metres):  t_cam_in_imu = R_cam2imu * p_cam + translation
+@property (nonatomic, strong) NSArray<NSNumber *> *translation;
+
+/// Name of the hand-eye method used.
+@property (nonatomic, copy) NSString *method;
+
+@end
+
+// ---------------------------------------------------------------------------
+// Calibrator
+// ---------------------------------------------------------------------------
+
+/// Estimates the rigid-body transform between the camera and IMU frames using
+/// OpenCV's cv::calibrateHandEye.
+///
+/// Workflow:
+///   1. Simultaneously record camera board-poses (from ChArUco tracking) and
+///      IMU samples while moving the device through varied motions.
+///   2. Call -addCameraPoseRotation:translation:timestamp: for every frame
+///      where a valid board pose was estimated.
+///   3. Call -addIMUSamples: with the corresponding window of raw gyro data.
+///   4. Call -calibrate once enough motion pairs are available.
+@interface IMUExtrinsicsCalibrator : NSObject
+
+/// Number of camera poses collected so far.
+@property (nonatomic, assign, readonly) NSInteger poseCount;
+
+/// Minimum number of relative-motion pairs required before -calibrate may run.
+@property (nonatomic, assign) NSInteger minPairsRequired;
+
+/// Add one camera board-pose (rotation matrix 3×3 + translation 3×1) with its
+/// acquisition timestamp.
+- (void)addCameraPoseRotation:(NSArray<NSArray<NSNumber *> *> *)R
+                  translation:(NSArray<NSNumber *> *)t
+                    timestamp:(double)timestamp;
+
+/// Append raw IMU samples to the internal buffer.
+- (void)addIMUSamples:(NSArray<IMUSampleObjC *> *)samples;
+
+/// Run hand-eye calibration (Tsai method) and return the result.
+/// Returns nil when fewer than minPairsRequired pairs are available.
+- (nullable IMUExtrinsicsResult *)calibrate;
+
+/// Clear all accumulated data and reset counters.
+- (void)reset;
+
+@end
+
+NS_ASSUME_NONNULL_END
