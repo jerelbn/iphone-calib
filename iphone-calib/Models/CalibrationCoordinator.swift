@@ -15,9 +15,11 @@ final class CalibrationCoordinator: ObservableObject {
     @Published var calibrationMode: CalibrationMode = .cameraIntrinsics {
         didSet {
             guard calibrationMode != oldValue else { return }
-            detectedCount   = 0
-            totalFrameCount = 0
-            statusMessage   = calibrationMode == .cameraIntrinsics
+            detectedCount    = 0
+            totalFrameCount  = 0
+            detectionOverlay = nil
+            arManager.previewView.updateDetectedPoints([])
+            statusMessage    = calibrationMode == .cameraIntrinsics
                 ? "Ready — tap Capture to add images"
                 : "Ready — press Start to collect data"
         }
