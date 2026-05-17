@@ -12,6 +12,7 @@ final class ARSessionManager: NSObject, ObservableObject {
     private let videoOutput    = AVCaptureVideoDataOutput()
     private let outputQueue    = DispatchQueue(label: "com.calibration.camera",
                                                qos: .userInteractive)
+    private var orientationObserver: NSObjectProtocol?
 
     /// UIView hosting the live camera preview.
     let previewView = CameraPreviewHostView()
@@ -22,9 +23,14 @@ final class ARSessionManager: NSObject, ObservableObject {
     override init() {
         super.init()
         configurePipeline()
+        configureOrientationUpdates()
     }
 
     deinit {
+        if let orientationObserver {
+            NotificationCenter.default.removeObserver(orientationObserver)
+        }
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
         videoOutput.setSampleBufferDelegate(nil, queue: nil)
     }
 
@@ -85,9 +91,6 @@ final class ARSessionManager: NSObject, ObservableObject {
             if conn.isCameraIntrinsicMatrixDeliverySupported {
                 conn.isCameraIntrinsicMatrixDeliveryEnabled = true
             }
-            if conn.isVideoOrientationSupported {
-                conn.videoOrientation = .portrait
-            }
         }
 
         captureSession.commitConfiguration()
@@ -96,11 +99,54 @@ final class ARSessionManager: NSObject, ObservableObject {
         // Preserve full FOV so the view does not appear to "zoom" when
         // overlays refresh or when the session restarts.
         previewLayer.videoGravity = .resizeAspect
-        if let conn = previewLayer.connection,
-           conn.isVideoOrientationSupported {
-            conn.videoOrientation = .portrait
-        }
         previewView.setPreviewLayer(previewLayer)
+        refreshVideoOrientation()
+    }
+
+    private func configureOrientationUpdates() {
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        orientationObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshVideoOrientation()
+        }
+    }
+
+    private func currentInterfaceOrientation() -> UIInterfaceOrientation? {
+        if let sceneOrientation = previewView.window?.windowScene?.interfaceOrientation {
+            return sceneOrientation
+        }
+
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        return scene?.interfaceOrientation
+    }
+
+    private func refreshVideoOrientation() {
+        guard let interfaceOrientation = currentInterfaceOrientation(),
+              let videoOrientation = AVCaptureVideoOrientation(interfaceOrientation: interfaceOrientation) else {
+            return
+        }
+
+        outputQueue.async { [weak self] in
+            guard let self,
+                  let conn = self.videoOutput.connection(with: .video),
+                  conn.isVideoOrientationSupported else {
+                return
+            }
+            if conn.videoOrientation != videoOrientation {
+                conn.videoOrientation = videoOrientation
+            }
+        }
+
+        if let conn = previewView.previewLayer?.connection,
+           conn.isVideoOrientationSupported,
+           conn.videoOrientation != videoOrientation {
+            conn.videoOrientation = videoOrientation
+        }
     }
 
     // MARK: - Lifecycle
@@ -109,7 +155,10 @@ final class ARSessionManager: NSObject, ObservableObject {
         outputQueue.async { [weak self] in
             guard let self, !self.captureSession.isRunning else { return }
             self.captureSession.startRunning()
-            DispatchQueue.main.async { self.isRunning = true }
+            DispatchQueue.main.async {
+                self.isRunning = true
+                self.refreshVideoOrientation()
+            }
         }
     }
 
@@ -123,6 +172,23 @@ final class ARSessionManager: NSObject, ObservableObject {
 
     func reset() {
         stop()
+    }
+}
+
+private extension AVCaptureVideoOrientation {
+    init?(interfaceOrientation: UIInterfaceOrientation) {
+        switch interfaceOrientation {
+        case .portrait:
+            self = .portrait
+        case .portraitUpsideDown:
+            self = .portraitUpsideDown
+        case .landscapeLeft:
+            self = .landscapeLeft
+        case .landscapeRight:
+            self = .landscapeRight
+        default:
+            return nil
+        }
     }
 }
 

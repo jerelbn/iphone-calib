@@ -44,15 +44,15 @@ final class CameraPreviewHostView: UIView {
         }
 
         let path = UIBezierPath()
+        let orientation = previewLayer.connection?.videoOrientation ?? .portrait
         for p in normalizedPoints {
-            // Raw CVPixelBuffer coordinates are sensor-native; rotate into
-            // portrait metadata space and invert both axes so translation
-            // direction matches the displayed preview.
-            let portraitPoint = CGPoint(x: p.y, y: 1.0 - p.x)
+            // Convert sensor-native normalized coordinates into the active
+            // preview orientation before mapping into layer space.
+            let orientedPoint = orientedMetadataPoint(from: p, orientation: orientation)
             let mappedRect = previewLayer.layerRectConverted(
                 fromMetadataOutputRect: CGRect(
-                    x: portraitPoint.x,
-                    y: portraitPoint.y,
+                    x: orientedPoint.x,
+                    y: orientedPoint.y,
                     width: 0,
                     height: 0
                 )
@@ -67,6 +67,24 @@ final class CameraPreviewHostView: UIView {
             ))
         }
         pointsLayer.path = path.cgPath
+    }
+
+    private func orientedMetadataPoint(
+        from point: CGPoint,
+        orientation: AVCaptureVideoOrientation
+    ) -> CGPoint {
+        switch orientation {
+        case .portrait:
+            return CGPoint(x: point.y, y: 1.0 - point.x)
+        case .portraitUpsideDown:
+            return CGPoint(x: 1.0 - point.y, y: point.x)
+        case .landscapeRight:
+            return point
+        case .landscapeLeft:
+            return CGPoint(x: 1.0 - point.x, y: 1.0 - point.y)
+        @unknown default:
+            return CGPoint(x: point.y, y: 1.0 - point.x)
+        }
     }
 
     override func layoutSubviews() {
