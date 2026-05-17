@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import UIKit
+import QuartzCore
 
 /// Central state manager for the calibration app.
 ///
@@ -54,6 +55,9 @@ final class CalibrationCoordinator: ObservableObject {
     // MARK: - Internal frame cache
 
     private var lastFrame: SyncedFrame?
+    /// Throttle live ChArUco detection to ~10 fps so OpenCV does not run every camera frame.
+    private var lastDetectionTime: TimeInterval = 0
+    private static let detectionInterval: TimeInterval = 0.10   // 100 ms ≈ 10 fps
 
     // MARK: - Sensor infrastructure
 
@@ -89,9 +93,13 @@ final class CalibrationCoordinator: ObservableObject {
         switch calibrationMode {
 
         case .cameraIntrinsics:
-            // Always cache the latest frame and refresh the detection overlay.
+            // Always cache the latest frame.
             lastFrame = frame
             totalFrameCount += 1
+            // Run OpenCV detection only at ~10 fps to keep the CPU cool.
+            let now = CACurrentMediaTime()
+            guard now - lastDetectionTime >= Self.detectionInterval else { return }
+            lastDetectionTime = now
             let points = cameraCalibrator
                 .detectedNormalizedPoints(fromFrame: frame.cameraImage)
                 .map(\ .cgPointValue)

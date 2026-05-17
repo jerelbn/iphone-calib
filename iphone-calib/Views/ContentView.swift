@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var coordinator = CalibrationCoordinator()
+    @State private var showResults = true
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -66,12 +67,32 @@ struct ContentView: View {
             Spacer()
 
             if coordinator.hasResults {
-                ResultsView(coordinator: coordinator)
-                    .padding()
-                    .background(.ultraThinMaterial)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                    .padding(.horizontal)
-                    .padding(.bottom, 8)
+                VStack(spacing: 0) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { showResults.toggle() }
+                    } label: {
+                        HStack {
+                            Text("Results")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Image(systemName: showResults ? "chevron.down" : "chevron.up")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                    }
+
+                    if showResults {
+                        Divider()
+                        ResultsView(coordinator: coordinator)
+                            .padding()
+                    }
+                }
+                .background(.ultraThinMaterial)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal)
+                .padding(.bottom, 8)
             }
 
             // Stacked icon + caption label (tab-bar style): reliably fits
@@ -100,13 +121,33 @@ struct ContentView: View {
                         .padding(.vertical, 8)
 
                     if coordinator.hasResults {
-                        ResultsView(coordinator: coordinator)
-                            .frame(maxHeight: compactHeight ? 60 : 100)
-                            .padding(8)
-                            .background(.regularMaterial)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .padding(.horizontal, 8)
-                            .padding(.bottom, 6)
+                        VStack(spacing: 0) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) { showResults.toggle() }
+                            } label: {
+                                HStack {
+                                    Text("Results")
+                                        .font(.caption.weight(.semibold))
+                                    Spacer()
+                                    Image(systemName: showResults ? "chevron.down" : "chevron.up")
+                                        .font(.caption2)
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                            }
+
+                            if showResults {
+                                Divider()
+                                ResultsView(coordinator: coordinator)
+                                    .frame(maxHeight: compactHeight ? 60 : 100)
+                                    .padding(8)
+                            }
+                        }
+                        .background(.regularMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 6)
                     }
 
                     Spacer(minLength: 0)

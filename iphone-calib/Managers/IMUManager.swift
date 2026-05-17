@@ -9,7 +9,7 @@ final class IMUManager: ObservableObject {
 
     @Published private(set) var isRunning = false
 
-    // 200 Hz gives ~10 IMU samples per 60 fps camera frame.
+    // 200 Hz gives ~6 IMU samples per 30 fps camera frame.
     static let updateInterval: TimeInterval = 1.0 / 200.0
     private static let bufferCapacity = 4000 // ~20 s at 200 Hz
 
@@ -18,7 +18,7 @@ final class IMUManager: ObservableObject {
         let q = OperationQueue()
         q.name = "com.calibration.imu"
         q.maxConcurrentOperationCount = 1
-        q.qualityOfService = .userInteractive
+        q.qualityOfService = .userInitiated
         return q
     }()
 

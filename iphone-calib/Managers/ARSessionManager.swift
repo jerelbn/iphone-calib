@@ -11,7 +11,7 @@ final class ARSessionManager: NSObject, ObservableObject {
     private let captureSession = AVCaptureSession()
     private let videoOutput    = AVCaptureVideoDataOutput()
     private let outputQueue    = DispatchQueue(label: "com.calibration.camera",
-                                               qos: .userInteractive)
+                                               qos: .userInitiated)
     private var orientationObserver: NSObjectProtocol?
 
     /// UIView hosting the live camera preview.
@@ -53,28 +53,51 @@ final class ARSessionManager: NSObject, ObservableObject {
         }
         print("[ARSessionManager] Selected camera: \(device.localizedName) (\(device.deviceType.rawValue))")
 
-        // Highest-resolution format available on this device.
-        if let bestFormat = device.formats
-            .filter({ CMFormatDescriptionGetMediaType($0.formatDescription) == kCMMediaType_Video })
-            .max(by: {
-                CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
-                CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
-            }) {
-            do {
-                try device.lockForConfiguration()
-                device.activeFormat = bestFormat
-                device.unlockForConfiguration()
-            } catch {
-                print("[ARSessionManager] Format lock failed: \(error)")
-            }
-        }
-
         guard let input = try? AVCaptureDeviceInput(device: device),
               captureSession.canAddInput(input) else {
             captureSession.commitConfiguration()
             return
         }
         captureSession.addInput(input)
+
+        // Choose a format around 1920 px wide — more than enough for calibration,
+        // much cheaper than the sensor's native maximum.
+        // This MUST happen after addInput; adding an input resets activeFormat.
+        let targetWidth: Int32 = 1920
+        let targetFps: Double  = 10
+        let videoFormats = device.formats.filter {
+            CMFormatDescriptionGetMediaType($0.formatDescription) == kCMMediaType_Video
+        }
+        // Keep only formats that support the target frame rate.
+        let fpsFiltered = videoFormats.filter { fmt in
+            fmt.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
+            }
+        }
+        let pool = fpsFiltered.isEmpty ? videoFormats : fpsFiltered
+        // Prefer the highest width ≤ targetWidth; fall back to the narrowest available.
+        let candidates = pool.filter {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= targetWidth
+        }
+        let finalPool = candidates.isEmpty ? pool : candidates
+        if let chosenFormat = finalPool.max(by: {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
+            CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
+        }) {
+            do {
+                try device.lockForConfiguration()
+                device.activeFormat = chosenFormat
+                // Lock frame rate — this controls both the data output and the preview layer.
+                let frameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFps))
+                device.activeVideoMinFrameDuration = frameDuration
+                device.activeVideoMaxFrameDuration = frameDuration
+                device.unlockForConfiguration()
+                let dim = CMVideoFormatDescriptionGetDimensions(chosenFormat.formatDescription)
+                print("[ARSessionManager] Format: \(dim.width)×\(dim.height) @ \(Int(targetFps)) fps")
+            } catch {
+                print("[ARSessionManager] Format lock failed: \(error)")
+            }
+        }
 
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
