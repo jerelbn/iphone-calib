@@ -23,6 +23,7 @@ final class IMUManager: ObservableObject {
     }()
 
     private var _samples: [IMUSample] = []
+    private var _head = 0   // index of the oldest element once the buffer is full
     private let lock = NSLock()
 
     // Called on the IMU queue for each new sample.
@@ -54,9 +55,12 @@ final class IMUManager: ObservableObject {
                     (motion.userAcceleration.z + motion.gravity.z) * 9.80665)
             )
             self.lock.lock()
-            self._samples.append(sample)
-            if self._samples.count > Self.bufferCapacity {
-                self._samples.removeFirst()
+            if self._samples.count < Self.bufferCapacity {
+                self._samples.append(sample)
+            } else {
+                // O(1) circular overwrite — no element shifting.
+                self._samples[self._head] = sample
+                self._head = (self._head + 1) % Self.bufferCapacity
             }
             self.lock.unlock()
             self.onNewSample?(sample)
@@ -72,6 +76,7 @@ final class IMUManager: ObservableObject {
     func reset() {
         lock.lock()
         _samples.removeAll(keepingCapacity: true)
+        _head = 0
         lock.unlock()
     }
 

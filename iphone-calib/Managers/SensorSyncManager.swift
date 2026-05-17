@@ -36,10 +36,9 @@ final class SensorSyncManager {
         prevFrameTimestamp = frame.timestamp
 
         let synced = SyncedFrame(
-            timestamp:      frame.timestamp,
-            cameraImage:    frame.cameraImage,
-            intrinsics:     frame.intrinsics,
-            depthSample:    frame.depthSample,
+            timestamp:        frame.timestamp,
+            cameraImage:      frame.cameraImage,
+            intrinsics:       frame.intrinsics,
             imuSamplesWindow: imuWindow
         )
         onSyncedFrame?(synced)

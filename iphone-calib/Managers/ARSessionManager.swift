@@ -1,112 +1,171 @@
-import ARKit
-import SceneKit
+import AVFoundation
+import CoreVideo
+import UIKit
 
-/// Drives an ARKit world-tracking session and exposes raw camera frames and
-/// LiDAR depth maps. The `ARSCNView` is used as the render target so that the
-/// standard ARKit camera background is displayed automatically.
-final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
+/// Drives an AVFoundation capture session targeting the ultrawide camera
+/// (falling back to wide-angle) and exposes raw CVPixelBuffer frames.
+final class ARSessionManager: NSObject, ObservableObject {
 
-    @Published private(set) var isRunning      = false
-    @Published private(set) var supportsLiDAR  = false
+    @Published private(set) var isRunning = false
 
-    /// The underlying ARKit session shared with the preview view.
-    let arSession = ARSession()
+    private let captureSession = AVCaptureSession()
+    private let videoOutput    = AVCaptureVideoDataOutput()
+    private let outputQueue    = DispatchQueue(label: "com.calibration.camera",
+                                               qos: .userInteractive)
 
-    /// SwiftUI embeds this view to show the live camera feed.
-    let sceneView: ARSCNView = {
-        let v = ARSCNView()
-        v.automaticallyUpdatesLighting = false
-        v.showsStatistics = false
-        v.scene = SCNScene()
-        return v
-    }()
+    /// UIView hosting the live camera preview.
+    let previewView = CameraPreviewHostView()
 
     /// Delivers every new frame on an arbitrary background queue.
-    /// Consumers must dispatch to the main actor themselves if needed.
     var onNewFrame: ((SyncedFrame) -> Void)?
-
-    private var lastFrameTimestamp: Timestamp = 0
 
     override init() {
         super.init()
-        supportsLiDAR = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
-        sceneView.session = arSession
-        arSession.delegate = self
+        configurePipeline()
+    }
+
+    deinit {
+        videoOutput.setSampleBufferDelegate(nil, queue: nil)
+    }
+
+    // MARK: - Private setup
+
+    private func configurePipeline() {
+        captureSession.beginConfiguration()
+        captureSession.sessionPreset = .inputPriority
+
+        // Prefer ultrawide; fall back to wide-angle.
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera],
+            mediaType: .video,
+            position: .back
+        )
+        guard let device = discovery.devices.first else {
+            captureSession.commitConfiguration()
+            print("[ARSessionManager] No suitable rear camera found")
+            return
+        }
+        print("[ARSessionManager] Selected camera: \(device.localizedName) (\(device.deviceType.rawValue))")
+
+        // Highest-resolution format available on this device.
+        if let bestFormat = device.formats
+            .filter({ CMFormatDescriptionGetMediaType($0.formatDescription) == kCMMediaType_Video })
+            .max(by: {
+                CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
+                CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
+            }) {
+            do {
+                try device.lockForConfiguration()
+                device.activeFormat = bestFormat
+                device.unlockForConfiguration()
+            } catch {
+                print("[ARSessionManager] Format lock failed: \(error)")
+            }
+        }
+
+        guard let input = try? AVCaptureDeviceInput(device: device),
+              captureSession.canAddInput(input) else {
+            captureSession.commitConfiguration()
+            return
+        }
+        captureSession.addInput(input)
+
+        videoOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        ]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(self, queue: outputQueue)
+        guard captureSession.canAddOutput(videoOutput) else {
+            captureSession.commitConfiguration()
+            return
+        }
+        captureSession.addOutput(videoOutput)
+
+        if let conn = videoOutput.connection(with: .video) {
+            if conn.isCameraIntrinsicMatrixDeliverySupported {
+                conn.isCameraIntrinsicMatrixDeliveryEnabled = true
+            }
+            if conn.isVideoOrientationSupported {
+                conn.videoOrientation = .portrait
+            }
+        }
+
+        captureSession.commitConfiguration()
+
+        let previewLayer = AVCaptureVideoPreviewLayer(session: captureSession)
+        // Preserve full FOV so the view does not appear to "zoom" when
+        // overlays refresh or when the session restarts.
+        previewLayer.videoGravity = .resizeAspect
+        if let conn = previewLayer.connection,
+           conn.isVideoOrientationSupported {
+            conn.videoOrientation = .portrait
+        }
+        previewView.setPreviewLayer(previewLayer)
     }
 
     // MARK: - Lifecycle
 
     func start() {
-        let config = ARWorldTrackingConfiguration()
-        config.worldAlignment = .gravity
-
-        // Enable LiDAR depth if the device supports it
-        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-            config.frameSemantics.insert(.sceneDepth)
+        outputQueue.async { [weak self] in
+            guard let self, !self.captureSession.isRunning else { return }
+            self.captureSession.startRunning()
+            DispatchQueue.main.async { self.isRunning = true }
         }
-
-        // Pick highest-resolution video format for sub-pixel calibration accuracy
-        if let bestFormat = ARWorldTrackingConfiguration.supportedVideoFormats.max(
-            by: { $0.imageResolution.width < $1.imageResolution.width }
-        ) {
-            config.videoFormat = bestFormat
-        }
-
-        arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
-        DispatchQueue.main.async { self.isRunning = true }
     }
 
     func stop() {
-        arSession.pause()
-        DispatchQueue.main.async { self.isRunning = false }
+        outputQueue.async { [weak self] in
+            guard let self, self.captureSession.isRunning else { return }
+            self.captureSession.stopRunning()
+            DispatchQueue.main.async { self.isRunning = false }
+        }
     }
 
     func reset() {
         stop()
-        lastFrameTimestamp = 0
     }
+}
 
-    // MARK: - ARSessionDelegate
+// MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
 
-    func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        let ts = frame.timestamp
+extension ARSessionManager: AVCaptureVideoDataOutputSampleBufferDelegate {
 
-        // --- ARKit intrinsics (column-major simd_float3x3) ---
-        // col 0: (fx,  0,  0)
-        // col 1: ( 0, fy,  0)
-        // col 2: (cx, cy,  1)
-        let K = frame.camera.intrinsics
-        let w = Int(frame.camera.imageResolution.width)
-        let h = Int(frame.camera.imageResolution.height)
-        let intrinsics = CameraIntrinsics(
-            fx: K[0][0], fy: K[1][1],
-            cx: K[2][0], cy: K[2][1],
-            imageWidth: w, imageHeight: h
-        )
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        // --- LiDAR depth ---
-        var depthSample: DepthSample?
-        if let sd = frame.sceneDepth {
-            depthSample = DepthSample(
-                timestamp: ts,
-                depthMap: sd.depthMap,
-                confidenceMap: sd.confidenceMap
+        // CMSampleBuffer presentation time is on the same host clock as CoreMotion.
+        let ts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+
+        // Extract the 3×3 intrinsic matrix embedded in each sample buffer.
+        let intrinsics: CameraIntrinsics
+        if let data = CMGetAttachment(
+            sampleBuffer,
+            key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
+            attachmentModeOut: nil
+        ) as? Data, data.count == MemoryLayout<matrix_float3x3>.size {
+            let m = data.withUnsafeBytes { $0.load(as: matrix_float3x3.self) }
+            // Column-major: col0=(fx,0,0), col1=(0,fy,0), col2=(cx,cy,1)
+            intrinsics = CameraIntrinsics(
+                fx: m[0][0], fy: m[1][1],
+                cx: m[2][0], cy: m[2][1],
+                imageWidth: w, imageHeight: h
             )
+        } else {
+            intrinsics = CameraIntrinsics(fx: 0, fy: 0, cx: 0, cy: 0,
+                                          imageWidth: w, imageHeight: h)
         }
 
-        let syncedFrame = SyncedFrame(
+        let frame = SyncedFrame(
             timestamp: ts,
-            cameraImage: frame.capturedImage,
+            cameraImage: pixelBuffer,
             intrinsics: intrinsics,
-            depthSample: depthSample,
             imuSamplesWindow: []   // filled by SensorSyncManager
         )
-
-        lastFrameTimestamp = ts
-        onNewFrame?(syncedFrame)
-    }
-
-    func session(_ session: ARSession, didFailWithError error: Error) {
-        print("[ARSessionManager] Session error: \(error.localizedDescription)")
+        onNewFrame?(frame)
     }
 }

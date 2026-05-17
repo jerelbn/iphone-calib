@@ -29,11 +29,6 @@ struct StatusOverlayView: View {
                 .font(.caption2)
                 .foregroundStyle(coordinator.canCalibrate ? .green : .secondary)
 
-                if coordinator.lidarAvailable {
-                    Label("LiDAR", systemImage: "sensor.tag.radiowaves.forward.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.cyan)
-                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

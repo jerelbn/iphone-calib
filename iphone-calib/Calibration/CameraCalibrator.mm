@@ -20,7 +20,7 @@ static const int   kSquaresX      = 5;
 static const int   kSquaresY      = 7;
 static const float kSquareLength  = 0.035f;   // metres  (35 mm → 5×7 board fits US Letter)
 static const float kMarkerLength  = 0.025f;   // metres  (25 mm ≈ 71 % of square)
-static const int   kMinFrames     = 20;
+static const int   kMinFrames     = 15;       // rational model needs ≥15 diverse views
 static const int   kMinCorners    = 6;        // per frame to be accepted
 
 // ---------------------------------------------------------------------------
@@ -84,14 +84,19 @@ static cv::Mat grayFromPixelBuffer(CVPixelBufferRef pb) {
     cv::Mat gray;
     if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
         fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-        // Luma plane is already grayscale.
-        cv::Mat luma((int)h, (int)w, CV_8UC1, base, bpr);
+        // For bi-planar YCbCr use the plane-specific accessors; CVPixelBufferGetBaseAddress
+        // is undefined for bi-planar formats on IOSurface-backed buffers.
+        void        *yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+        const size_t yBpr  = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        cv::Mat luma((int)h, (int)w, CV_8UC1, yBase, yBpr);
         luma.copyTo(gray);
-    } else {
-        // Assume BGRA / RGBA.
-        const int channels = (fmt == kCVPixelFormatType_32BGRA) ? 4 : 4;
-        cv::Mat bgra((int)h, (int)w, CV_8UC(channels), base, bpr);
+    } else if (fmt == kCVPixelFormatType_32BGRA) {
+        cv::Mat bgra((int)h, (int)w, CV_8UC4, base, bpr);
         cv::cvtColor(bgra, gray, cv::COLOR_BGRA2GRAY);
+    } else {
+        // Assume 32RGBA (e.g. kCVPixelFormatType_32RGBA).
+        cv::Mat rgba((int)h, (int)w, CV_8UC4, base, bpr);
+        cv::cvtColor(rgba, gray, cv::COLOR_RGBA2GRAY);
     }
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     return gray;
@@ -161,8 +166,7 @@ markerCorners:(std::vector<std::vector<cv::Point2f>> &)mc
     double rms = 0.0;
     try {
         rms = cv::calibrateCamera(
-            objPts, imgPts, _imageSize, K, D, rvecs, tvecs,
-            cv::CALIB_RATIONAL_MODEL
+            objPts, imgPts, _imageSize, K, D, rvecs, tvecs
         );
     } catch (const cv::Exception &e) {
         NSLog(@"[CameraCalibrator] calibrateCamera exception: %s", e.what());
@@ -251,9 +255,9 @@ markerCorners:(std::vector<std::vector<cv::Point2f>> &)mc
     cv::Mat gray = grayFromPixelBuffer(pixelBuffer);
     if (gray.empty()) return nil;
 
-    // Draw on an RGBA colour version
-    cv::Mat color;
-    cv::cvtColor(gray, color, cv::COLOR_GRAY2BGRA);
+    // Draw on a blank 3-channel image and later convert black pixels to transparent.
+    // This prevents a second full-frame image from being composited over the live preview.
+    cv::Mat color = cv::Mat::zeros(gray.size(), CV_8UC3);
 
     std::vector<cv::Point2f> corners;
     std::vector<int>         ids;
@@ -265,11 +269,21 @@ markerCorners:(std::vector<std::vector<cv::Point2f>> &)mc
         cv::aruco::drawDetectedMarkers(color, mc, mi);
     if (!ids.empty())
         cv::aruco::drawDetectedCornersCharuco(color, corners, ids,
-                                              cv::Scalar(0, 255, 0, 255));
+                                              cv::Scalar(0, 255, 0));
 
-    // BGRA → RGBA
+    // BGR -> RGBA
     cv::Mat rgba;
-    cv::cvtColor(color, rgba, cv::COLOR_BGRA2RGBA);
+    cv::cvtColor(color, rgba, cv::COLOR_BGR2RGBA);
+
+    // Make only drawn pixels opaque; keep everything else fully transparent.
+    cv::Mat grayMask;
+    cv::cvtColor(color, grayMask, cv::COLOR_BGR2GRAY);
+    cv::Mat alphaMask;
+    cv::threshold(grayMask, alphaMask, 1, 255, cv::THRESH_BINARY);
+    std::vector<cv::Mat> rgbaChannels;
+    cv::split(rgba, rgbaChannels);
+    rgbaChannels[3] = alphaMask;
+    cv::merge(rgbaChannels, rgba);
 
     NSData *data = [NSData dataWithBytes:rgba.data
                                   length:rgba.total() * rgba.elemSize()];
@@ -280,11 +294,38 @@ markerCorners:(std::vector<std::vector<cv::Point2f>> &)mc
         kCGBitmapByteOrderDefault | kCGImageAlphaLast,
         dp, nil, false, kCGRenderingIntentDefault);
 
-    UIImage *img = [UIImage imageWithCGImage:cg];
+    // The AVCapture preview layer is already set to portrait. Returning .up here
+    // avoids applying an extra 90-degree rotation to the overlay image.
+    UIImage *img = [UIImage imageWithCGImage:cg scale:1.0
+                                 orientation:UIImageOrientationUp];
     CGImageRelease(cg);
     CGDataProviderRelease(dp);
     CGColorSpaceRelease(cs);
     return img;
+}
+
+- (NSArray<NSValue *> *)detectedNormalizedPointsFromFrame:(CVPixelBufferRef)pixelBuffer {
+    cv::Mat gray = grayFromPixelBuffer(pixelBuffer);
+    if (gray.empty()) return @[];
+
+    std::vector<cv::Point2f> corners;
+    std::vector<int> ids;
+    std::vector<std::vector<cv::Point2f>> mc;
+    std::vector<int> mi;
+    _detector->detectBoard(gray, corners, ids, mc, mi);
+
+    if (corners.empty()) return @[];
+
+    const float invW = 1.0f / (float)gray.cols;
+    const float invH = 1.0f / (float)gray.rows;
+
+    NSMutableArray<NSValue *> *points = [NSMutableArray arrayWithCapacity:corners.size()];
+    for (const cv::Point2f &p : corners) {
+        const CGFloat nx = (CGFloat)(p.x * invW);
+        const CGFloat ny = (CGFloat)(p.y * invH);
+        [points addObject:[NSValue valueWithCGPoint:CGPointMake(nx, ny)]];
+    }
+    return points;
 }
 
 - (void)reset {

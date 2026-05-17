@@ -14,25 +14,16 @@ struct IMUSample {
     let accelerometer: SIMD3<Double>
 }
 
-struct DepthSample {
-    let timestamp: Timestamp
-    /// Float32 depth map in metres, same resolution as ARDepthData.
-    let depthMap: CVPixelBuffer
-    /// Optional per-pixel confidence (ARConfidenceLevel encoded as uint8).
-    let confidenceMap: CVPixelBuffer?
-}
-
 // MARK: - Synced frame
 
-/// One camera frame together with any depth data and the window of IMU samples
-/// collected since the previous camera frame.
+/// One camera frame together with the window of IMU samples collected since
+/// the previous camera frame.
 struct SyncedFrame {
     let timestamp: Timestamp
     /// YCbCr 4:2:0 full-range pixel buffer from ARFrame.
     let cameraImage: CVPixelBuffer
     /// ARKit estimated camera intrinsics for this frame.
     let intrinsics: CameraIntrinsics
-    let depthSample: DepthSample?
     /// All IMU samples whose timestamps fall in (prev_frame_t, this_frame_t].
     let imuSamplesWindow: [IMUSample]
 }

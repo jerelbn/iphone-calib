@@ -2,110 +2,39 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var coordinator = CalibrationCoordinator()
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var isLandscape: Bool { verticalSizeClass == .compact }
+    private var isCompactPortraitWidth: Bool {
+        UIScreen.main.bounds.width <= 375
+    }
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack {
 
             // ── Live camera feed ──────────────────────────────────────────
-            CameraPreviewView(sceneView: coordinator.arManager.sceneView)
+            CameraPreviewView(previewView: coordinator.arManager.previewView)
                 .ignoresSafeArea()
 
             // ── ChArUco detection overlay (refreshed at ~10 fps) ──────────
             if let overlay = coordinator.detectionOverlay {
                 Image(uiImage: overlay)
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
+                    .aspectRatio(contentMode: .fit)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
-                    .opacity(0.65)
+                    .opacity(1.0)
             }
 
-            // ── HUD ───────────────────────────────────────────────────────
-            VStack(spacing: 0) {
-
-                // Top bar: mode picker + status
-                VStack(spacing: 8) {
-                    Picker("Mode", selection: $coordinator.calibrationMode) {
-                        ForEach(CalibrationMode.allCases, id: \.self) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(coordinator.isCollecting || coordinator.isCalibrating)
-
-                    StatusOverlayView(coordinator: coordinator)
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 10)
-                .background(.ultraThinMaterial)
-
-                Spacer()
-
-                // Results panel
-                if coordinator.hasResults {
-                    ResultsView(coordinator: coordinator)
-                        .padding()
-                        .background(.ultraThinMaterial)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                        .padding(.horizontal)
-                        .padding(.bottom, 8)
-                }
-
-                // Control buttons bar
-                HStack(spacing: 0) {
-                    // Reset
-                    Button {
-                        coordinator.reset()
-                    } label: {
-                        Label("Reset", systemImage: "arrow.counterclockwise")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    .disabled(coordinator.isCalibrating)
-                    .padding(.horizontal, 6)
-
-                    // Start / Stop
-                    if coordinator.isCollecting {
-                        Button {
-                            coordinator.stopCollection()
-                        } label: {
-                            Label("Stop", systemImage: "stop.circle.fill")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .padding(.horizontal, 6)
-                    } else {
-                        Button {
-                            coordinator.startCollection()
-                        } label: {
-                            Label("Start", systemImage: "record.circle")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .disabled(coordinator.isCalibrating)
-                        .padding(.horizontal, 6)
-                    }
-
-                    // Calibrate
-                    Button {
-                        coordinator.runCalibration()
-                    } label: {
-                        Label("Calibrate", systemImage: "waveform.path.ecg")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
-                    .disabled(!coordinator.canCalibrate || coordinator.isCalibrating)
-                    .padding(.horizontal, 6)
-                }
-                .padding()
-                .background(.ultraThinMaterial)
+            // ── HUD — portrait vs landscape ───────────────────────────────
+            if isLandscape {
+                landscapeHUD
+            } else {
+                portraitHUD
             }
 
-            // Calibrating spinner
+            // ── Calibrating spinner (centred) ─────────────────────────────
             if coordinator.isCalibrating {
                 ProgressView("Calibrating…")
                     .padding(20)
@@ -114,8 +43,180 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            // Start AR session immediately so the camera preview is live
             coordinator.arManager.start()
         }
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .active:     coordinator.arManager.start()
+            case .background: coordinator.arManager.stop()
+            default:          break
+            }
+        }
+    }
+
+    // MARK: - Portrait layout (top bar + bottom button bar)
+
+    private var portraitHUD: some View {
+        VStack(spacing: 0) {
+            pickerAndStatus
+                .padding(.horizontal)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial)
+
+            Spacer()
+
+            if coordinator.hasResults {
+                ResultsView(coordinator: coordinator)
+                    .padding()
+                    .background(.ultraThinMaterial)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+            }
+
+            // Stacked icon + caption label (tab-bar style): reliably fits
+            // three buttons across any iPhone width or Dynamic Type size.
+            HStack(spacing: 0) {
+                resetButton(compact: isCompactPortraitWidth)
+                middleButton(compact: isCompactPortraitWidth)
+                calibrateButton(compact: isCompactPortraitWidth)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial)
+        }
+    }
+
+    // MARK: - Landscape layout (leading sidebar)
+
+    private var landscapeHUD: some View {
+        GeometryReader { proxy in
+            let compactHeight = proxy.size.height < 390
+
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    pickerAndStatus
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 8)
+
+                    if coordinator.hasResults {
+                        ResultsView(coordinator: coordinator)
+                            .frame(maxHeight: compactHeight ? 60 : 100)
+                            .padding(8)
+                            .background(.regularMaterial)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 6)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    if compactHeight {
+                        HStack(spacing: 6) {
+                            resetButton(compact: true)
+                            middleButton(compact: true)
+                            calibrateButton(compact: true)
+                        }
+                        .padding(8)
+                    } else {
+                        VStack(spacing: 4) {
+                            resetButton(compact: false)
+                            middleButton(compact: false)
+                            calibrateButton(compact: false)
+                        }
+                        .padding(8)
+                        .layoutPriority(1)
+                    }
+                }
+                .frame(width: compactHeight ? 250 : 220)
+                .background(.ultraThinMaterial)
+
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: - Shared header (background applied at call site)
+
+    private var pickerAndStatus: some View {
+        VStack(spacing: 8) {
+            Picker("Mode", selection: $coordinator.calibrationMode) {
+                ForEach(CalibrationMode.allCases, id: \.self) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(coordinator.isCollecting || coordinator.isCalibrating)
+
+            StatusOverlayView(coordinator: coordinator)
+        }
+    }
+
+    // MARK: - Individual buttons
+
+    private func resetButton(compact: Bool) -> some View {
+        controlButton("Reset", icon: "arrow.counterclockwise", tint: .orange,
+                      disabled: coordinator.isCalibrating, compact: compact) { coordinator.reset() }
+    }
+
+    @ViewBuilder
+    private func middleButton(compact: Bool) -> some View {
+        if coordinator.calibrationMode == .cameraIntrinsics {
+            controlButton("Capture", icon: "camera.circle.fill", tint: .green,
+                          disabled: coordinator.isCalibrating, compact: compact) { coordinator.captureIntrinsicsFrame() }
+        } else if coordinator.isCollecting {
+            controlButton("Stop", icon: "stop.circle.fill", tint: .red,
+                          disabled: false, compact: compact) { coordinator.stopCollection() }
+        } else {
+            controlButton("Start", icon: "record.circle", tint: .green,
+                          disabled: coordinator.isCalibrating, compact: compact) { coordinator.startCollection() }
+        }
+    }
+
+    private func calibrateButton(compact: Bool) -> some View {
+        controlButton("Calibrate", icon: "waveform.path.ecg", tint: .blue,
+                      disabled: !coordinator.canCalibrate || coordinator.isCalibrating, compact: compact) { coordinator.runCalibration() }
+    }
+
+    /// Portrait: icon stacked above caption text (tab-bar style) — always fits
+    ///           in the ~90 pt content width per button on the narrowest iPhone.
+    /// Landscape: standard side-by-side label — the 220 pt sidebar has plenty of room.
+    private func controlButton(
+        _ title: String,
+        icon: String,
+        tint: Color,
+        disabled: Bool,
+        compact: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            if compact {
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+            } else {
+                if isLandscape {
+                    Label(title, systemImage: icon)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity)
+                } else {
+                    VStack(spacing: 2) {
+                        Image(systemName: icon)
+                            .font(.system(size: 20))
+                        Text(title)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(tint)
+        .disabled(disabled)
+        .padding(.horizontal, compact ? 2 : 4)
     }
 }
+

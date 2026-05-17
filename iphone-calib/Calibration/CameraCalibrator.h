@@ -80,6 +80,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Returns an annotated RGBA UIImage with detected markers / corners drawn.
 - (nullable UIImage *)annotatedPreviewFromFrame:(CVPixelBufferRef)pixelBuffer;
 
+/// Returns detected ChArUco corners as normalized points (x,y in [0,1])
+/// in the raw frame coordinate system.
+- (NSArray<NSValue *> *)detectedNormalizedPointsFromFrame:(CVPixelBufferRef)pixelBuffer;
+
 /// Discard all accumulated data and reset counters.
 - (void)reset;
 

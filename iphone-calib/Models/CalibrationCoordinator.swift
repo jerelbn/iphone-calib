@@ -11,11 +11,19 @@ final class CalibrationCoordinator: ObservableObject {
 
     // MARK: - Published UI state
 
-    @Published var calibrationMode: CalibrationMode = .cameraIntrinsics
+    @Published var calibrationMode: CalibrationMode = .cameraIntrinsics {
+        didSet {
+            guard calibrationMode != oldValue else { return }
+            detectedCount   = 0
+            totalFrameCount = 0
+            statusMessage   = calibrationMode == .cameraIntrinsics
+                ? "Ready — tap Capture to add images"
+                : "Ready — press Start to collect data"
+        }
+    }
     @Published var isCollecting   = false
     @Published var isCalibrating  = false
-    @Published var statusMessage  = "Ready — press Start to collect data"
-    @Published var lidarAvailable = false
+    @Published var statusMessage  = "Ready — tap Capture to add images"
 
     /// Live ChArUco-detection preview image (updated at ~10 fps while collecting).
     @Published var detectionOverlay: UIImage?
@@ -35,8 +43,17 @@ final class CalibrationCoordinator: ObservableObject {
             : Int(imuCalibrator.minPairsRequired)
     }
     var canCalibrate: Bool {
-        !isCollecting && !isCalibrating && detectedCount >= requiredCount
+        switch calibrationMode {
+        case .cameraIntrinsics:
+            return !isCalibrating && detectedCount >= requiredCount
+        case .imuExtrinsics:
+            return !isCollecting && !isCalibrating && detectedCount >= requiredCount
+        }
     }
+
+    // MARK: - Internal frame cache
+
+    private var lastFrame: SyncedFrame?
 
     // MARK: - Sensor infrastructure
 
@@ -55,7 +72,6 @@ final class CalibrationCoordinator: ObservableObject {
     // MARK: - Init
 
     init() {
-        lidarAvailable = arManager.supportsLiDAR
         setupSensorSync()
     }
 
@@ -70,23 +86,21 @@ final class CalibrationCoordinator: ObservableObject {
     }
 
     private func handleFrame(_ frame: SyncedFrame) {
-        guard isCollecting else { return }
-        totalFrameCount += 1
-
         switch calibrationMode {
 
         case .cameraIntrinsics:
-            let accepted = cameraCalibrator.processFrame(frame.cameraImage)
-            if accepted {
-                detectedCount = Int(cameraCalibrator.detectedFrameCount)
-                statusMessage = "Detected \(detectedCount) / \(requiredCount) frames"
-            }
-            // Refresh detection overlay at ~10 fps
-            if totalFrameCount % 6 == 0 {
-                detectionOverlay = cameraCalibrator.annotatedPreview(fromFrame: frame.cameraImage)
-            }
+            // Always cache the latest frame and refresh the detection overlay.
+            lastFrame = frame
+            totalFrameCount += 1
+            let points = cameraCalibrator
+                .detectedNormalizedPoints(fromFrame: frame.cameraImage)
+                .map(\ .cgPointValue)
+            arManager.previewView.updateDetectedPoints(points)
+            detectionOverlay = nil
 
         case .imuExtrinsics:
+            guard isCollecting else { return }
+            totalFrameCount += 1
             // Use ARKit intrinsics (or stored camera-calib result if available)
             let K = intrinsicsMatrix(from: frame.intrinsics)
             let D = storedDistCoeffs()
@@ -125,8 +139,27 @@ final class CalibrationCoordinator: ObservableObject {
 
     func stopCollection() {
         isCollecting = false
-        detectionOverlay = nil
         statusMessage = "Stopped. \(detectedCount) samples collected. Tap Calibrate."
+    }
+
+    /// Capture the current camera frame and accumulate its corners for intrinsic calibration.
+    func captureIntrinsicsFrame() {
+        guard let frame = lastFrame else {
+            statusMessage = "No frame available — point the camera at the board"
+            return
+        }
+        let accepted = cameraCalibrator.processFrame(frame.cameraImage)
+        if accepted {
+            detectedCount = Int(cameraCalibrator.detectedFrameCount)
+            let needed = requiredCount
+            if detectedCount < needed {
+                statusMessage = "Captured \(detectedCount) image\(detectedCount == 1 ? "" : "s") — need \(needed - detectedCount) more"
+            } else {
+                statusMessage = "Captured \(detectedCount) images — tap Calibrate when ready"
+            }
+        } else {
+            statusMessage = "Board not detected — reposition and try again"
+        }
     }
 
     func reset() {
@@ -137,7 +170,11 @@ final class CalibrationCoordinator: ObservableObject {
         cameraResult    = nil
         imuResult       = nil
         detectionOverlay = nil
-        statusMessage   = "Ready — press Start to collect data"
+        arManager.previewView.updateDetectedPoints([])
+        lastFrame        = nil
+        statusMessage    = calibrationMode == .cameraIntrinsics
+            ? "Ready — tap Capture to add images"
+            : "Ready — press Start to collect data"
 
         cameraCalibrator.reset()
         imuCalibrator.reset()
