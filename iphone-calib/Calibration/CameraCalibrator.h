@@ -21,6 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Number of frames that contributed to the calibration solve.
 @property (nonatomic, assign) NSInteger framesUsed;
 
+/// Per-frame RMS reprojection error (one value per frame, in pixels).
+@property (nonatomic, strong) NSArray<NSNumber *> *perFrameRMS;
+
 @end
 
 // ---------------------------------------------------------------------------
@@ -40,7 +43,9 @@ NS_ASSUME_NONNULL_BEGIN
 // ---------------------------------------------------------------------------
 
 /// Accumulates ChArUco board detections from CVPixelBuffer frames and
-/// computes camera intrinsics via cv::calibrateCamera.
+/// computes camera intrinsics via a Levenberg-Marquardt nonlinear
+/// least-squares solver that jointly optimises intrinsics (fx, fy, cx, cy,
+/// k1, k2, p1, p2, k3) and per-frame poses to minimise reprojection error.
 ///
 /// Board parameters (print at physical size):
 ///   Dictionary : DICT_4X4_50
@@ -63,8 +68,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 // ── Calibration ─────────────────────────────────────────────────────────────
 
-/// Run cv::calibrateCamera with all accumulated corner sets.
-/// Returns nil when fewer than minFramesRequired frames were detected.
+/// Run nonlinear least-squares (Levenberg-Marquardt) with all accumulated
+/// corner sets. Returns nil when fewer than minFramesRequired frames were detected.
 - (nullable CameraCalibrationResult *)calibrate;
 
 // ── Pose estimation (for IMU extrinsics mode) ────────────────────────────────

@@ -13,6 +13,155 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/core.hpp>
 
+// Eigen is used for the nonlinear least-squares (Levenberg-Marquardt) solver
+// that replaces cv::calibrateCamera.
+#include <Eigen/Dense>
+#include <cmath>
+
+// ---------------------------------------------------------------------------
+// MARK: - Nonlinear least-squares camera calibration (Levenberg-Marquardt)
+//
+// Parameter vector layout
+//   [0]     fx
+//   [1]     fy
+//   [2]     cx
+//   [3]     cy
+//   [4..8]  k1, k2, p1, p2, k3  (Brown-Conrady distortion)
+//   [9+6i .. 9+6i+5]  rx,ry,rz, tx,ty,tz  for frame i  (Rodrigues angle-axis)
+//
+// Residuals: for every observed 2-D corner j in frame i
+//   r[2*(base+j)+0] = u_proj - u_obs
+//   r[2*(base+j)+1] = v_proj - v_obs
+// ---------------------------------------------------------------------------
+
+/// Rodrigues angle-axis → 3×3 rotation matrix.
+static Eigen::Matrix3d nlsRodrigues(const Eigen::Vector3d &r)
+{
+    const double theta = r.norm();
+    if (theta < 1e-9) return Eigen::Matrix3d::Identity();
+    const Eigen::Vector3d n = r / theta;
+    Eigen::Matrix3d K;
+    K <<      0.0, -n[2],  n[1],
+           n[2],   0.0, -n[0],
+          -n[1],  n[0],   0.0;
+    return std::cos(theta) * Eigen::Matrix3d::Identity()
+         + (1.0 - std::cos(theta)) * n * n.transpose()
+         + std::sin(theta) * K;
+}
+
+/// Project a single world point through the camera model.
+/// R and t must already be computed for this frame.
+static inline Eigen::Vector2d nlsProjectInner(
+        const Eigen::Vector3d &Xw,
+        const Eigen::Matrix3d &R,
+        const Eigen::Vector3d &t,
+        double fx, double fy, double cx, double cy,
+        double k1, double k2, double p1, double p2, double k3)
+{
+    const Eigen::Vector3d Xc = R * Xw + t;
+    const double inv_z = 1.0 / Xc[2];
+    const double xn = Xc[0] * inv_z;
+    const double yn = Xc[1] * inv_z;
+    const double r2  = xn*xn + yn*yn;
+    const double r4  = r2*r2;
+    const double r6  = r4*r2;
+    const double rad = 1.0 + k1*r2 + k2*r4 + k3*r6;
+    const double xd  = xn*rad + 2.0*p1*xn*yn    + p2*(r2 + 2.0*xn*xn);
+    const double yd  = yn*rad + p1*(r2 + 2.0*yn*yn) + 2.0*p2*xn*yn;
+    return { fx*xd + cx, fy*yd + cy };
+}
+
+/// Compute the full residual vector from the current parameter vector.
+static void nlsResiduals(
+        const Eigen::VectorXd                       &params,
+        const std::vector<std::vector<cv::Point3f>> &objPts,
+        const std::vector<std::vector<cv::Point2f>> &imgPts,
+        Eigen::VectorXd                             &r)
+{
+    const double fx = params[0], fy = params[1], cx = params[2], cy = params[3];
+    const double k1 = params[4], k2 = params[5], p1 = params[6], p2 = params[7], k3 = params[8];
+    int idx = 0;
+    const int N = (int)objPts.size();
+    for (int i = 0; i < N; ++i) {
+        const int off = 9 + 6 * i;
+        const Eigen::Matrix3d R = nlsRodrigues({params[off], params[off+1], params[off+2]});
+        const Eigen::Vector3d t(params[off+3], params[off+4], params[off+5]);
+        for (int j = 0; j < (int)objPts[i].size(); ++j) {
+            const Eigen::Vector3d Xw(objPts[i][j].x, objPts[i][j].y, objPts[i][j].z);
+            const Eigen::Vector2d uv = nlsProjectInner(Xw, R, t, fx, fy, cx, cy, k1, k2, p1, p2, k3);
+            r[idx++] = uv[0] - imgPts[i][j].x;
+            r[idx++] = uv[1] - imgPts[i][j].y;
+        }
+    }
+}
+
+/// Levenberg-Marquardt solver.  Optimises params in-place.
+/// Returns final RMS reprojection error (pixels, per 2-D point).
+static double nlsCalibrateLM(
+        const std::vector<std::vector<cv::Point3f>> &objPts,
+        const std::vector<std::vector<cv::Point2f>> &imgPts,
+        Eigen::VectorXd                             &params)
+{
+    const int N   = (int)objPts.size();
+    const int nP  = (int)params.size();
+
+    int totalObs = 0;
+    for (const auto &v : imgPts) totalObs += (int)v.size();
+    const int nR = 2 * totalObs;
+
+    Eigen::VectorXd residuals(nR);
+    nlsResiduals(params, objPts, imgPts, residuals);
+    double cost = residuals.squaredNorm();
+
+    const double eps = 1e-5;   // central-difference step
+    double lambda    = -1.0;   // initialised on first iteration
+
+    for (int iter = 0; iter < 200; ++iter) {
+        // --- Jacobian via central differences ---
+        Eigen::MatrixXd J(nR, nP);
+        Eigen::VectorXd rp(nR), rm(nR);
+        for (int j = 0; j < nP; ++j) {
+            Eigen::VectorXd pp = params, pm = params;
+            pp[j] += eps;
+            pm[j] -= eps;
+            nlsResiduals(pp, objPts, imgPts, rp);
+            nlsResiduals(pm, objPts, imgPts, rm);
+            J.col(j) = (rp - rm) / (2.0 * eps);
+        }
+
+        const Eigen::MatrixXd JtJ = J.transpose() * J;
+        const Eigen::VectorXd Jtr = J.transpose() * residuals;
+
+        // Initialise lambda from the diagonal of J^T J (Marquardt scaling).
+        if (lambda < 0.0)
+            lambda = 1e-3 * JtJ.diagonal().maxCoeff();
+
+        // Solve (J^T J + λ·diag(J^T J) + ε·I) δ = −J^T r
+        Eigen::MatrixXd A = JtJ;
+        A.diagonal() += lambda * JtJ.diagonal().cwiseMax(1e-10)
+                      + 1e-12 * Eigen::VectorXd::Ones(nP);
+        const Eigen::VectorXd delta = A.ldlt().solve(-Jtr);
+
+        Eigen::VectorXd tryParams = params + delta;
+        Eigen::VectorXd tryResiduals(nR);
+        nlsResiduals(tryParams, objPts, imgPts, tryResiduals);
+        const double tryCost = tryResiduals.squaredNorm();
+
+        if (tryCost < cost) {
+            params    = tryParams;
+            residuals = tryResiduals;
+            cost      = tryCost;
+            lambda   *= 0.1;
+        } else {
+            lambda   *= 10.0;
+        }
+
+        if (delta.norm() < 1e-9) break;
+    }
+
+    return std::sqrt(cost / (double)totalObs);
+}
+
 // ---------------------------------------------------------------------------
 // Board constants — must match the printed calibration target.
 // ---------------------------------------------------------------------------
@@ -20,7 +169,7 @@ static const int   kSquaresX      = 5;
 static const int   kSquaresY      = 7;
 static const float kSquareLength  = 0.035f;   // metres  (35 mm → 5×7 board fits US Letter)
 static const float kMarkerLength  = 0.025f;   // metres  (25 mm ≈ 71 % of square)
-static const int   kMinFrames     = 15;       // rational model needs ≥15 diverse views
+static const int   kMinFrames     = 1;        // can calibrate with 1 frame; more = better quality
 static const int   kMinCorners    = 6;        // per frame to be accepted
 
 // ---------------------------------------------------------------------------
@@ -159,36 +308,92 @@ markerCorners:(std::vector<std::vector<cv::Point2f>> &)mc
 
     if ((int)objPts.size() < kMinFrames) return nil;
 
-    cv::Mat K  = cv::Mat::eye(3, 3, CV_64F);
-    cv::Mat D  = cv::Mat::zeros(5, 1, CV_64F);
-    std::vector<cv::Mat> rvecs, tvecs;
+    const int N      = (int)objPts.size();
+    const int nParams = 9 + 6 * N;
 
+    // ── Initialise parameter vector ──────────────────────────────────────────
+    Eigen::VectorXd params(nParams);
+
+    // Intrinsics: assume square pixels, principal point at image centre.
+    const double fw = std::max(_imageSize.width, _imageSize.height);
+    params[0] = fw;                            // fx
+    params[1] = fw;                            // fy
+    params[2] = _imageSize.width  * 0.5;       // cx
+    params[3] = _imageSize.height * 0.5;       // cy
+    params.segment(4, 5).setZero();            // k1,k2,p1,p2,k3
+
+    // Initialise each frame's pose via solvePnP using the identity-distortion guess.
+    cv::Mat K0 = (cv::Mat_<double>(3,3) <<
+        params[0], 0.0,       params[2],
+        0.0,       params[1], params[3],
+        0.0,       0.0,       1.0);
+    cv::Mat D0 = cv::Mat::zeros(5, 1, CV_64F);
+
+    for (int i = 0; i < N; ++i) {
+        cv::Mat rvec, tvec;
+        try {
+            cv::solvePnP(objPts[i], imgPts[i], K0, D0,
+                         rvec, tvec, false, cv::SOLVEPNP_ITERATIVE);
+        } catch (const cv::Exception &e) {
+            NSLog(@"[CameraCalibrator] solvePnP init failed for frame %d: %s", i, e.what());
+            return nil;
+        }
+        const int off = 9 + 6 * i;
+        params[off+0] = rvec.at<double>(0);
+        params[off+1] = rvec.at<double>(1);
+        params[off+2] = rvec.at<double>(2);
+        params[off+3] = tvec.at<double>(0);
+        params[off+4] = tvec.at<double>(1);
+        params[off+5] = tvec.at<double>(2);
+    }
+
+    // ── Levenberg-Marquardt optimisation ────────────────────────────────────
     double rms = 0.0;
     try {
-        rms = cv::calibrateCamera(
-            objPts, imgPts, _imageSize, K, D, rvecs, tvecs
-        );
-    } catch (const cv::Exception &e) {
-        NSLog(@"[CameraCalibrator] calibrateCamera exception: %s", e.what());
+        rms = nlsCalibrateLM(objPts, imgPts, params);
+    } catch (const std::exception &e) {
+        NSLog(@"[CameraCalibrator] NLS calibration failed: %s", e.what());
         return nil;
     }
 
-    // Package result
+    // ── Package result ───────────────────────────────────────────────────────
     CameraCalibrationResult *result = [[CameraCalibrationResult alloc] init];
 
-    NSMutableArray<NSArray<NSNumber *> *> *mat = [NSMutableArray array];
-    for (int r = 0; r < 3; r++) {
-        NSMutableArray<NSNumber *> *row = [NSMutableArray array];
-        for (int c = 0; c < 3; c++) [row addObject:@(K.at<double>(r, c))];
-        [mat addObject:row];
-    }
-    result.cameraMatrix = mat;
-
-    NSMutableArray<NSNumber *> *dist = [NSMutableArray array];
-    for (int i = 0; i < D.rows; i++) [dist addObject:@(D.at<double>(i, 0))];
-    result.distortionCoeffs  = dist;
+    const double fx = params[0], fy = params[1], cx = params[2], cy = params[3];
+    result.cameraMatrix = @[
+        @[@(fx),  @(0.0), @(cx) ],
+        @[@(0.0), @(fy),  @(cy) ],
+        @[@(0.0), @(0.0), @(1.0)]
+    ];
+    result.distortionCoeffs = @[
+        @(params[4]), @(params[5]), @(params[6]), @(params[7]), @(params[8])
+    ];
     result.reprojectionError = rms;
     result.framesUsed        = (NSInteger)objPts.size();
+
+    // ── Per-frame RMS (reproject with final params) ──────────────────────────
+    {
+        const double k1_f = params[4], k2_f = params[5];
+        const double p1_f = params[6], p2_f = params[7], k3_f = params[8];
+        NSMutableArray<NSNumber *> *perFrame = [NSMutableArray arrayWithCapacity:N];
+        for (int i = 0; i < N; ++i) {
+            const int off = 9 + 6 * i;
+            const Eigen::Matrix3d Ri = nlsRodrigues({params[off], params[off+1], params[off+2]});
+            const Eigen::Vector3d ti(params[off+3], params[off+4], params[off+5]);
+            double sumSq = 0.0;
+            for (int j = 0; j < (int)objPts[i].size(); ++j) {
+                const Eigen::Vector3d Xw(objPts[i][j].x, objPts[i][j].y, objPts[i][j].z);
+                const Eigen::Vector2d uv = nlsProjectInner(Xw, Ri, ti,
+                    fx, fy, cx, cy, k1_f, k2_f, p1_f, p2_f, k3_f);
+                const double du = uv[0] - imgPts[i][j].x;
+                const double dv = uv[1] - imgPts[i][j].y;
+                sumSq += du*du + dv*dv;
+            }
+            [perFrame addObject:@(std::sqrt(sumSq / (double)objPts[i].size()))];
+        }
+        result.perFrameRMS = perFrame;
+    }
+
     return result;
 }
 

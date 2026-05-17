@@ -27,8 +27,13 @@ private struct CameraResultSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Camera Intrinsics", systemImage: "camera.aperture")
-                .font(.headline)
+            // Header with quality badge
+            HStack(alignment: .firstTextBaseline) {
+                Label("Camera Intrinsics", systemImage: "camera.aperture")
+                    .font(.headline)
+                Spacer()
+                qualityBadge
+            }
 
             Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 3) {
                 gridRow("fx",          value: result.fx,               unit: "px")
@@ -46,7 +51,88 @@ private struct CameraResultSection: View {
                 .map { String(format: "%+.5f", $0) }
                 .joined(separator: "  "))
                 .font(.caption2.monospaced())
+
+            // Per-frame residual chart (only when more than one frame exists)
+            if result.perFrameRMS.count > 0 {
+                perFrameChart
+            }
         }
+    }
+
+    // MARK: Quality badge
+
+    private var qualityBadge: some View {
+        let (label, color) = Self.qualityInfo(rms: result.reprojectionError)
+        return Text(label)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.18), in: Capsule())
+    }
+
+    // MARK: Per-frame bar chart
+
+    private var perFrameChart: some View {
+        let vals   = result.perFrameRMS
+        let maxRMS = max(vals.max() ?? 1.0, 0.1)
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text("Per-frame residuals (\(vals.count) frames)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format: "max %.2f px", maxRMS))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            Canvas { ctx, size in
+                let barW = size.width / CGFloat(vals.count)
+                let drawH = size.height - 2
+
+                // Bars
+                for (i, rms) in vals.enumerated() {
+                    let barH = CGFloat(rms / maxRMS) * drawH
+                    let rect = CGRect(
+                        x: CGFloat(i) * barW + 0.5,
+                        y: size.height - barH,
+                        width: max(barW - 1.0, 1.0),
+                        height: barH
+                    )
+                    let c = Self.qualityColor(rms: rms)
+                    ctx.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(c))
+                }
+
+                // Dashed reference line at 1.0 px (when visible)
+                if maxRMS > 1.0 {
+                    let y = size.height - CGFloat(1.0 / maxRMS) * drawH
+                    var line = Path()
+                    line.move(to:    CGPoint(x: 0,          y: y))
+                    line.addLine(to: CGPoint(x: size.width, y: y))
+                    ctx.stroke(line, with: .color(.white.opacity(0.35)),
+                               style: StrokeStyle(lineWidth: 0.5, dash: [3, 2]))
+                }
+            }
+            .frame(height: 44)
+            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
+        }
+    }
+
+    // MARK: Helpers
+
+    private static func qualityInfo(rms: Double) -> (String, Color) {
+        switch rms {
+        case ..<0.5: return ("Excellent", .green)
+        case ..<1.0: return ("Good",      .teal)
+        case ..<2.0: return ("Fair",      .yellow)
+        default:     return ("Poor",      .red)
+        }
+    }
+
+    private static func qualityColor(rms: Double) -> Color {
+        qualityInfo(rms: rms).1
     }
 
     private func gridRow(_ label: String, value: Double, unit: String) -> some View {

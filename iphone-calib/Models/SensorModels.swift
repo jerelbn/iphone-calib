@@ -51,6 +51,8 @@ struct CameraCalibResultSwift {
     let distortionCoeffs: [Double] // k1,k2,p1,p2,k3
     let reprojectionError: Double
     let framesUsed: Int
+    /// Per-frame RMS reprojection error (pixels). One entry per calibration frame.
+    let perFrameRMS: [Double]
 
     var fx: Double { cameraMatrix[0][0] }
     var fy: Double { cameraMatrix[1][1] }
@@ -62,6 +64,7 @@ struct CameraCalibResultSwift {
         distortionCoeffs = objc.distortionCoeffs.map { $0.doubleValue }
         reprojectionError = objc.reprojectionError
         framesUsed       = Int(objc.framesUsed)
+        perFrameRMS      = (objc.perFrameRMS ?? []).map { $0.doubleValue }
     }
 }
 

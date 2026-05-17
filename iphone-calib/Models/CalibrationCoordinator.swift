@@ -202,7 +202,7 @@ final class CalibrationCoordinator: ObservableObject {
                     if let r = result {
                         self.cameraResult = CameraCalibResultSwift(from: r)
                         self.statusMessage =
-                            String(format: "Done ✓  RMS %.4f px  (%d frames)",
+                            String(format: "Calibrated ✓  RMS %.3f px  (%d frames) — capture more to refine",
                                    r.reprojectionError, r.framesUsed)
                     } else {
                         self.statusMessage = "Calibration failed — collect more frames"
