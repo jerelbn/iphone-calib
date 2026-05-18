@@ -151,7 +151,7 @@ static double gtsamCalibrateLM(
 
     // Soft prior on calibration to anchor scale (prevents degenerate solutions)
     const auto calNoise = gtsam::noiseModel::Diagonal::Sigmas(
-        (gtsam::Vector(9) << 200, 200, 0.01, 200, 200, 0.5, 0.5, 0.1, 0.1)
+        (gtsam::Vector(9) << 500, 500, 500, 500, 0.01, 0.01, 0.01, 0.01, 0.01)
             .finished());
     graph.addPrior<gtsam::Cal3DS2>(gtsam::Symbol('K', 0), cal0, calNoise);
 
