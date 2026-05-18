@@ -34,7 +34,29 @@ targets:
         GCC_ENABLE_CPP_RTTI: YES
         HEADER_SEARCH_PATHS:
           - $(inherited)
+          # GTSAM's bundled Eigen must come before the project Eigen to avoid
+          # type mismatches in gtsam/base/Vector.h (ConstantReturnType vs ZeroReturnType)
+          - $(SRCROOT)/Frameworks/gtsam/include/gtsam/3rdparty/Eigen
+          - $(SRCROOT)/Frameworks/gtsam/include
+          - $(SRCROOT)/Frameworks/boost/include
           - $(SRCROOT)/Eigen
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/Frameworks/gtsam/lib
+          - $(SRCROOT)/Frameworks/boost/lib
+        OTHER_LDFLAGS:
+          - $(inherited)
+          # GTSAM core
+          - -lgtsam
+          # Boost libs required by GTSAM
+          - -lboost_serialization
+          - -lboost_system
+          - -lboost_filesystem
+          - -lboost_thread
+          - -lboost_date_time
+          - -lboost_regex
+          - -lboost_timer
+          - -lboost_chrono
         FRAMEWORK_SEARCH_PATHS:
           - $(inherited)
           - $(SRCROOT)/Frameworks

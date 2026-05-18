@@ -29,3 +29,6 @@ charuco_board.png
 
 # macOS
 .DS_Store
+
+# GTSAM build artifacts
+.gtsam-build/

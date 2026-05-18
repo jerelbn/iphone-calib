@@ -13,153 +13,217 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/core.hpp>
 
-// Eigen is used for the nonlinear least-squares (Levenberg-Marquardt) solver
-// that replaces cv::calibrateCamera.
 #include <Eigen/Dense>
 #include <cmath>
 
 // ---------------------------------------------------------------------------
-// MARK: - Nonlinear least-squares camera calibration (Levenberg-Marquardt)
+// MARK: - GTSAM camera calibration
+// ---------------------------------------------------------------------------
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdocumentation"
+#pragma clang diagnostic ignored "-Wundef"
+#pragma clang diagnostic ignored "-Wunused-parameter"
+#include <gtsam/geometry/Cal3DS2.h>
+#include <gtsam/geometry/Pose3.h>
+#include <gtsam/geometry/PinholeCamera.h>
+#include <gtsam/nonlinear/NonlinearFactor.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <gtsam/nonlinear/LevenbergMarquardtParams.h>
+#include <gtsam/nonlinear/Values.h>
+#include <gtsam/inference/Symbol.h>
+#pragma clang diagnostic pop
+
+// ---------------------------------------------------------------------------
+// MARK: - GTSAM-based camera calibration
 //
-// Parameter vector layout
+// Parameter vector layout (shared between pose initialisation and result read-back)
 //   [0]     fx
 //   [1]     fy
 //   [2]     cx
 //   [3]     cy
-//   [4..8]  k1, k2, p1, p2, k3  (Brown-Conrady distortion)
-//   [9+6i .. 9+6i+5]  rx,ry,rz, tx,ty,tz  for frame i  (Rodrigues angle-axis)
-//
-// Residuals: for every observed 2-D corner j in frame i
-//   r[2*(base+j)+0] = u_proj - u_obs
-//   r[2*(base+j)+1] = v_proj - v_obs
+//   [4..7]  k1, k2, p1, p2  (Cal3DS2 distortion; no k3)
+//   [8]     0.0  (reserved; was k3)
+//   [9+6i .. 9+6i+5]  rx,ry,rz, tx,ty,tz  for frame i  (OpenCV Rodrigues / world-to-cam)
 // ---------------------------------------------------------------------------
 
-/// Rodrigues angle-axis → 3×3 rotation matrix.
-static Eigen::Matrix3d nlsRodrigues(const Eigen::Vector3d &r)
+/// Factor: reprojection error for a single 2-D corner with known 3-D board position.
+class CalibrationFactor
+    : public gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Cal3DS2>
 {
-    const double theta = r.norm();
-    if (theta < 1e-9) return Eigen::Matrix3d::Identity();
-    const Eigen::Vector3d n = r / theta;
-    Eigen::Matrix3d K;
-    K <<      0.0, -n[2],  n[1],
-           n[2],   0.0, -n[0],
-          -n[1],  n[0],   0.0;
-    return std::cos(theta) * Eigen::Matrix3d::Identity()
-         + (1.0 - std::cos(theta)) * n * n.transpose()
-         + std::sin(theta) * K;
-}
+    gtsam::Point3 worldPt_;
+    gtsam::Point2 observed_;
 
-/// Project a single world point through the camera model.
-/// R and t must already be computed for this frame.
-static inline Eigen::Vector2d nlsProjectInner(
-        const Eigen::Vector3d &Xw,
-        const Eigen::Matrix3d &R,
-        const Eigen::Vector3d &t,
-        double fx, double fy, double cx, double cy,
-        double k1, double k2, double p1, double p2, double k3)
-{
-    const Eigen::Vector3d Xc = R * Xw + t;
-    const double inv_z = 1.0 / Xc[2];
-    const double xn = Xc[0] * inv_z;
-    const double yn = Xc[1] * inv_z;
-    const double r2  = xn*xn + yn*yn;
-    const double r4  = r2*r2;
-    const double r6  = r4*r2;
-    const double rad = 1.0 + k1*r2 + k2*r4 + k3*r6;
-    const double xd  = xn*rad + 2.0*p1*xn*yn    + p2*(r2 + 2.0*xn*xn);
-    const double yd  = yn*rad + p1*(r2 + 2.0*yn*yn) + 2.0*p2*xn*yn;
-    return { fx*xd + cx, fy*yd + cy };
-}
+public:
+    CalibrationFactor(gtsam::Key poseKey, gtsam::Key calKey,
+                      const gtsam::Point3 &pt, const gtsam::Point2 &obs,
+                      const gtsam::SharedNoiseModel &model)
+        : gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Cal3DS2>(
+              model, poseKey, calKey),
+          worldPt_(pt), observed_(obs) {}
 
-/// Compute the full residual vector from the current parameter vector.
-static void nlsResiduals(
-        const Eigen::VectorXd                       &params,
-        const std::vector<std::vector<cv::Point3f>> &objPts,
-        const std::vector<std::vector<cv::Point2f>> &imgPts,
-        Eigen::VectorXd                             &r)
+    gtsam::Vector evaluateError(
+        const gtsam::Pose3    &pose,
+        const gtsam::Cal3DS2  &cal,
+        boost::optional<gtsam::Matrix &> H1 = boost::none,
+        boost::optional<gtsam::Matrix &> H2 = boost::none) const override
+    {
+        // DimK for Cal3DS2 = 9
+        static constexpr int DimK = gtsam::Cal3DS2::dimension;
+
+        gtsam::PinholeCamera<gtsam::Cal3DS2> cam(pose, cal);
+        try {
+            if (H1 || H2) {
+                Eigen::Matrix<double, 2, 6>    Dp;
+                Eigen::Matrix<double, 2, DimK> Dc;
+                gtsam::Point2 proj = cam.project(
+                    worldPt_,
+                    H1 ? gtsam::OptionalJacobian<2,6>(Dp)    : gtsam::OptionalJacobian<2,6>(),
+                    gtsam::OptionalJacobian<2,3>(),           // Dpoint: fixed board point
+                    H2 ? gtsam::OptionalJacobian<2,DimK>(Dc) : gtsam::OptionalJacobian<2,DimK>());
+                if (H1) { H1->resize(2, 6);    *H1 = Dp; }
+                if (H2) { H2->resize(2, DimK); *H2 = Dc; }
+                return proj - observed_;
+            } else {
+                return cam.project(worldPt_) - observed_;
+            }
+        } catch (const gtsam::CheiralityException &) {
+            if (H1) { H1->resize(2, 6);    H1->setZero(); }
+            if (H2) { H2->resize(2, DimK); H2->setZero(); }
+            return gtsam::Vector2::Zero();
+        }
+    }
+};
+
+/// Run GTSAM LM optimisation.  Reads and writes params using the same layout
+/// as nlsCalibrateLM.  Returns RMS reprojection error.
+static double gtsamCalibrateLM(
+    const std::vector<std::vector<cv::Point3f>> &objPts,
+    const std::vector<std::vector<cv::Point2f>> &imgPts,
+    Eigen::VectorXd                             &params)
 {
-    const double fx = params[0], fy = params[1], cx = params[2], cy = params[3];
-    const double k1 = params[4], k2 = params[5], p1 = params[6], p2 = params[7], k3 = params[8];
-    int idx = 0;
     const int N = (int)objPts.size();
+
+    // ----- Initial calibration from params -----
+    const double fx0 = params[0], fy0 = params[1];
+    const double cx0 = params[2], cy0 = params[3];
+    const double k1_0 = params[4], k2_0 = params[5];
+    const double p1_0 = params[6], p2_0 = params[7];
+    // Cal3DS2: (fx, fy, skew, cx, cy, k1, k2, p1, p2)  — no k3
+    gtsam::Cal3DS2 cal0(fx0, fy0, 0.0, cx0, cy0, k1_0, k2_0, p1_0, p2_0);
+
+    // ----- Initial poses (convert from OpenCV world-to-cam to GTSAM cam-in-world) -----
+    gtsam::Values initial;
+    initial.insert(gtsam::Symbol('K', 0), cal0);
+
     for (int i = 0; i < N; ++i) {
         const int off = 9 + 6 * i;
-        const Eigen::Matrix3d R = nlsRodrigues({params[off], params[off+1], params[off+2]});
-        const Eigen::Vector3d t(params[off+3], params[off+4], params[off+5]);
+        const Eigen::Vector3d rv(params[off], params[off+1], params[off+2]);
+        const Eigen::Vector3d tv(params[off+3], params[off+4], params[off+5]);
+        // OpenCV solvePnP gives world-to-camera: p_c = R_oc * p_w + t_oc
+        // GTSAM Pose3 is camera-in-world (T_wc): p_c = R_cw * (p_w - t_wc)
+        //   => R_cw = R_oc, t_wc = -R_oc^T * t_oc
+        cv::Mat rvec_cv = (cv::Mat_<double>(3,1) << rv[0], rv[1], rv[2]);
+        cv::Mat Rcv;
+        cv::Rodrigues(rvec_cv, Rcv);
+        Eigen::Matrix3d R_oc;
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                R_oc(r, c) = Rcv.at<double>(r, c);
+        const Eigen::Vector3d t_wc = -(R_oc.transpose() * tv);
+        gtsam::Rot3   rot(R_oc.transpose());
+        gtsam::Point3 trans(t_wc[0], t_wc[1], t_wc[2]);
+        initial.insert(gtsam::Symbol('x', i), gtsam::Pose3(rot, trans));
+    }
+
+    // ----- Factor graph -----
+    gtsam::NonlinearFactorGraph graph;
+    const auto noise = gtsam::noiseModel::Isotropic::Sigma(2, 1.0); // 1-pixel sigma
+
+    for (int i = 0; i < N; ++i) {
         for (int j = 0; j < (int)objPts[i].size(); ++j) {
-            const Eigen::Vector3d Xw(objPts[i][j].x, objPts[i][j].y, objPts[i][j].z);
-            const Eigen::Vector2d uv = nlsProjectInner(Xw, R, t, fx, fy, cx, cy, k1, k2, p1, p2, k3);
-            r[idx++] = uv[0] - imgPts[i][j].x;
-            r[idx++] = uv[1] - imgPts[i][j].y;
+            const gtsam::Point3 pt(objPts[i][j].x, objPts[i][j].y, objPts[i][j].z);
+            const gtsam::Point2 obs(imgPts[i][j].x, imgPts[i][j].y);
+            graph.add(CalibrationFactor(
+                gtsam::Symbol('x', i), gtsam::Symbol('K', 0), pt, obs, noise));
         }
     }
-}
 
-/// Levenberg-Marquardt solver.  Optimises params in-place.
-/// Returns final RMS reprojection error (pixels, per 2-D point).
-static double nlsCalibrateLM(
-        const std::vector<std::vector<cv::Point3f>> &objPts,
-        const std::vector<std::vector<cv::Point2f>> &imgPts,
-        Eigen::VectorXd                             &params)
-{
-    const int N   = (int)objPts.size();
-    const int nP  = (int)params.size();
+    // Soft prior on calibration to anchor scale (prevents degenerate solutions)
+    const auto calNoise = gtsam::noiseModel::Diagonal::Sigmas(
+        (gtsam::Vector(9) << 200, 200, 0.01, 200, 200, 0.5, 0.5, 0.1, 0.1)
+            .finished());
+    graph.addPrior<gtsam::Cal3DS2>(gtsam::Symbol('K', 0), cal0, calNoise);
 
-    int totalObs = 0;
-    for (const auto &v : imgPts) totalObs += (int)v.size();
-    const int nR = 2 * totalObs;
+    // ----- LM optimiser -----
+    gtsam::LevenbergMarquardtParams lmParams;
+    lmParams.maxIterations     = 200;
+    lmParams.relativeErrorTol  = 1e-8;
+    lmParams.absoluteErrorTol  = 1e-8;
+    lmParams.verbosity         = gtsam::NonlinearOptimizerParams::SILENT;
 
-    Eigen::VectorXd residuals(nR);
-    nlsResiduals(params, objPts, imgPts, residuals);
-    double cost = residuals.squaredNorm();
+    gtsam::LevenbergMarquardtOptimizer optimizer(graph, initial, lmParams);
+    const gtsam::Values result = optimizer.optimize();
 
-    const double eps = 1e-5;   // central-difference step
-    double lambda    = -1.0;   // initialised on first iteration
+    // ----- Read back calibration -----
+    const gtsam::Cal3DS2 calR = result.at<gtsam::Cal3DS2>(gtsam::Symbol('K', 0));
+    params[0] = calR.fx();
+    params[1] = calR.fy();
+    params[2] = calR.px();
+    params[3] = calR.py();
+    params[4] = calR.k1();
+    params[5] = calR.k2();
+    params[6] = calR.p1();
+    params[7] = calR.p2();
+    params[8] = 0.0;  // k3 — not modelled by Cal3DS2
 
-    for (int iter = 0; iter < 200; ++iter) {
-        // --- Jacobian via central differences ---
-        Eigen::MatrixXd J(nR, nP);
-        Eigen::VectorXd rp(nR), rm(nR);
-        for (int j = 0; j < nP; ++j) {
-            Eigen::VectorXd pp = params, pm = params;
-            pp[j] += eps;
-            pm[j] -= eps;
-            nlsResiduals(pp, objPts, imgPts, rp);
-            nlsResiduals(pm, objPts, imgPts, rm);
-            J.col(j) = (rp - rm) / (2.0 * eps);
-        }
+    // ----- Read back poses (convert GTSAM cam-in-world back to OpenCV world-to-cam) -----
+    for (int i = 0; i < N; ++i) {
+        const gtsam::Pose3    pose  = result.at<gtsam::Pose3>(gtsam::Symbol('x', i));
+        // pose.rotation().matrix() = R_wc (camera-in-world); transpose gives R_oc (world-to-cam)
+        const Eigen::Matrix3d R_oc  = pose.rotation().matrix().transpose();
+        const Eigen::Vector3d t_wc  = pose.translation();
+        const Eigen::Vector3d t_oc  = -(R_oc * t_wc);            // OpenCV translation
 
-        const Eigen::MatrixXd JtJ = J.transpose() * J;
-        const Eigen::VectorXd Jtr = J.transpose() * residuals;
+        cv::Mat Rcv(3, 3, CV_64F);
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                Rcv.at<double>(r, c) = R_oc(r, c);
+        cv::Mat rvec;
+        cv::Rodrigues(Rcv, rvec);
 
-        // Initialise lambda from the diagonal of J^T J (Marquardt scaling).
-        if (lambda < 0.0)
-            lambda = 1e-3 * JtJ.diagonal().maxCoeff();
-
-        // Solve (J^T J + λ·diag(J^T J) + ε·I) δ = −J^T r
-        Eigen::MatrixXd A = JtJ;
-        A.diagonal() += lambda * JtJ.diagonal().cwiseMax(1e-10)
-                      + 1e-12 * Eigen::VectorXd::Ones(nP);
-        const Eigen::VectorXd delta = A.ldlt().solve(-Jtr);
-
-        Eigen::VectorXd tryParams = params + delta;
-        Eigen::VectorXd tryResiduals(nR);
-        nlsResiduals(tryParams, objPts, imgPts, tryResiduals);
-        const double tryCost = tryResiduals.squaredNorm();
-
-        if (tryCost < cost) {
-            params    = tryParams;
-            residuals = tryResiduals;
-            cost      = tryCost;
-            lambda   *= 0.1;
-        } else {
-            lambda   *= 10.0;
-        }
-
-        if (delta.norm() < 1e-9) break;
+        const int off = 9 + 6 * i;
+        params[off+0] = rvec.at<double>(0);
+        params[off+1] = rvec.at<double>(1);
+        params[off+2] = rvec.at<double>(2);
+        params[off+3] = t_oc[0];
+        params[off+4] = t_oc[1];
+        params[off+5] = t_oc[2];
     }
 
-    return std::sqrt(cost / (double)totalObs);
+    // ----- RMS reprojection error using final params -----
+    cv::Mat K_final = (cv::Mat_<double>(3,3) <<
+        params[0], 0.0,       params[2],
+        0.0,       params[1], params[3],
+        0.0,       0.0,       1.0);
+    cv::Mat D_final = (cv::Mat_<double>(4,1) <<
+        params[4], params[5], params[6], params[7]);
+    int    totalObs = 0;
+    double sumSq    = 0.0;
+    for (int i = 0; i < N; ++i) {
+        const int off = 9 + 6 * i;
+        cv::Mat rvec_f = (cv::Mat_<double>(3,1) << params[off], params[off+1], params[off+2]);
+        cv::Mat tvec_f = (cv::Mat_<double>(3,1) << params[off+3], params[off+4], params[off+5]);
+        std::vector<cv::Point2f> projected;
+        cv::projectPoints(objPts[i], rvec_f, tvec_f, K_final, D_final, projected);
+        for (int j = 0; j < (int)projected.size(); ++j) {
+            const double du = projected[j].x - imgPts[i][j].x;
+            const double dv = projected[j].y - imgPts[i][j].y;
+            sumSq += du*du + dv*dv;
+            ++totalObs;
+        }
+    }
+    return std::sqrt(sumSq / (double)totalObs);
 }
 
 // ---------------------------------------------------------------------------
@@ -347,12 +411,12 @@ markerCorners:(std::vector<std::vector<cv::Point2f>> &)mc
         params[off+5] = tvec.at<double>(2);
     }
 
-    // ── Levenberg-Marquardt optimisation ────────────────────────────────────
+    // ── Levenberg-Marquardt optimisation (GTSAM) ────────────────────────────
     double rms = 0.0;
     try {
-        rms = nlsCalibrateLM(objPts, imgPts, params);
+        rms = gtsamCalibrateLM(objPts, imgPts, params);
     } catch (const std::exception &e) {
-        NSLog(@"[CameraCalibrator] NLS calibration failed: %s", e.what());
+        NSLog(@"[CameraCalibrator] calibration failed: %s", e.what());
         return nil;
     }
 
@@ -371,22 +435,23 @@ markerCorners:(std::vector<std::vector<cv::Point2f>> &)mc
     result.reprojectionError = rms;
     result.framesUsed        = (NSInteger)objPts.size();
 
-    // ── Per-frame RMS (reproject with final params) ──────────────────────────
+    // ── Per-frame RMS ────────────────────────────────────────────────────────
     {
-        const double k1_f = params[4], k2_f = params[5];
-        const double p1_f = params[6], p2_f = params[7], k3_f = params[8];
+        cv::Mat K_f = (cv::Mat_<double>(3,3) <<
+            fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0);
+        cv::Mat D_f = (cv::Mat_<double>(4,1) <<
+            params[4], params[5], params[6], params[7]);
         NSMutableArray<NSNumber *> *perFrame = [NSMutableArray arrayWithCapacity:N];
         for (int i = 0; i < N; ++i) {
             const int off = 9 + 6 * i;
-            const Eigen::Matrix3d Ri = nlsRodrigues({params[off], params[off+1], params[off+2]});
-            const Eigen::Vector3d ti(params[off+3], params[off+4], params[off+5]);
+            cv::Mat rvec_i = (cv::Mat_<double>(3,1) << params[off], params[off+1], params[off+2]);
+            cv::Mat tvec_i = (cv::Mat_<double>(3,1) << params[off+3], params[off+4], params[off+5]);
+            std::vector<cv::Point2f> projected;
+            cv::projectPoints(objPts[i], rvec_i, tvec_i, K_f, D_f, projected);
             double sumSq = 0.0;
-            for (int j = 0; j < (int)objPts[i].size(); ++j) {
-                const Eigen::Vector3d Xw(objPts[i][j].x, objPts[i][j].y, objPts[i][j].z);
-                const Eigen::Vector2d uv = nlsProjectInner(Xw, Ri, ti,
-                    fx, fy, cx, cy, k1_f, k2_f, p1_f, p2_f, k3_f);
-                const double du = uv[0] - imgPts[i][j].x;
-                const double dv = uv[1] - imgPts[i][j].y;
+            for (int j = 0; j < (int)projected.size(); ++j) {
+                const double du = projected[j].x - imgPts[i][j].x;
+                const double dv = projected[j].y - imgPts[i][j].y;
                 sumSq += du*du + dv*dv;
             }
             [perFrame addObject:@(std::sqrt(sumSq / (double)objPts[i].size()))];
