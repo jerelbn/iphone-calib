@@ -46,7 +46,7 @@ enum CalibrationMode: String, CaseIterable, Hashable {
 
 // MARK: - Calibration results (Swift-side mirror types)
 
-struct CameraCalibResultSwift {
+struct CameraCalibResultSwift: Codable {
     let cameraMatrix: [[Double]]   // 3×3
     let distortionCoeffs: [Double] // k1,k2,p1,p2,k3
     let reprojectionError: Double

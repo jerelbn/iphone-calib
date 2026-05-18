@@ -10,6 +10,34 @@ struct ResultsView: View {
                 if let r = coordinator.cameraResult {
                     CameraResultSection(result: r)
                 }
+
+                // Save / Load buttons for camera intrinsics
+                HStack(spacing: 10) {
+                    Button {
+                        coordinator.saveCameraResult()
+                    } label: {
+                        Label("Save", systemImage: "square.and.arrow.down")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(coordinator.cameraResult == nil)
+
+                    Button {
+                        coordinator.loadCameraResult()
+                    } label: {
+                        Label("Load", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+
+                    if let msg = coordinator.saveLoadMessage {
+                        Text(msg)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+
                 if let r = coordinator.imuResult {
                     IMUResultSection(result: r)
                 }

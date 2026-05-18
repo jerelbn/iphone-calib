@@ -44,6 +44,9 @@ final class CalibrationCoordinator: ObservableObject {
     @Published var cameraResult: CameraCalibResultSwift?
     @Published var imuResult:    IMUExtrinsicsResultSwift?
 
+    /// Transient message shown after a save/load operation.
+    @Published var saveLoadMessage: String?
+
     /// Latest IMU sample, throttled to ~20 Hz for display during collection.
     @Published var latestIMUSample: IMUSample?
 
@@ -90,6 +93,8 @@ final class CalibrationCoordinator: ObservableObject {
 
     init() {
         setupSensorSync()
+        loadCameraResult()
+        saveLoadMessage = nil   // don't surface the auto-load message on startup
     }
 
     // MARK: - Sensor sync handler
@@ -259,6 +264,7 @@ final class CalibrationCoordinator: ObservableObject {
                     guard let self else { return }
                     if let r = result {
                         self.cameraResult = CameraCalibResultSwift(from: r)
+                        self.saveCameraResult()
                         self.statusMessage =
                             String(format: "Calibrated ✓  RMS %.3f px  (%d frames) — capture more to refine",
                                    r.reprojectionError, r.framesUsed)
@@ -305,5 +311,45 @@ final class CalibrationCoordinator: ObservableObject {
             return r.distortionCoeffs.map { NSNumber(value: $0) }
         }
         return [0, 0, 0, 0, 0].map { NSNumber(value: $0) }
+    }
+
+    // MARK: - Persistence
+
+    private static let calibrationFileName = "camera_calibration.json"
+
+    private static var calibrationFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(calibrationFileName)
+    }
+
+    func saveCameraResult() {
+        guard let result = cameraResult else {
+            saveLoadMessage = "Nothing to save — run calibration first"
+            return
+        }
+        do {
+            let data = try JSONEncoder().encode(result)
+            try data.write(to: Self.calibrationFileURL, options: .atomicWrite)
+            saveLoadMessage = "Saved to Documents/\(Self.calibrationFileName)"
+        } catch {
+            saveLoadMessage = "Save failed: \(error.localizedDescription)"
+        }
+    }
+
+    func loadCameraResult() {
+        let url = Self.calibrationFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            saveLoadMessage = "No saved calibration found"
+            return
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let result = try JSONDecoder().decode(CameraCalibResultSwift.self, from: data)
+            cameraResult = result
+            saveLoadMessage = String(format: "Loaded — RMS %.3f px  (%d frames)",
+                                     result.reprojectionError, result.framesUsed)
+        } catch {
+            saveLoadMessage = "Load failed: \(error.localizedDescription)"
+        }
     }
 }

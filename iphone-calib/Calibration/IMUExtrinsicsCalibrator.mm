@@ -108,10 +108,10 @@ static gtsam::Rot3 preintegrateRotation(
 
     gtsam::PreintegratedImuMeasurements pim(params, gtsam::imuBias::ConstantBias());
     for (auto it = beg; std::next(it) != end; ++it) {
-        const double dt = std::next(it)->timestamp - it->timestamp;
+        const double dt = (*std::next(it)).timestamp - (*it).timestamp;
         if (dt <= 0.0) continue;
-        const gtsam::Vector3 acc (it->accX,  it->accY,  it->accZ);
-        const gtsam::Vector3 gyro(it->gyrX,  it->gyrY,  it->gyrZ);
+        const gtsam::Vector3 acc ((*it).accX,  (*it).accY,  (*it).accZ);
+        const gtsam::Vector3 gyro((*it).gyrX,  (*it).gyrY,  (*it).gyrZ);
         pim.integrateMeasurement(acc, gyro, dt);
     }
     return pim.deltaRij();
@@ -206,11 +206,11 @@ static gtsam::Rot3 preintegrateRotation(
             auto end = std::upper_bound(_imuSamples.begin(), _imuSamples.end(),
                                         _poseTimestamps[i],   cmpHi);
             for (auto it = beg; std::next(it) != end; ++it) {
-                const double dt = std::next(it)->timestamp - it->timestamp;
+                const double dt = (*std::next(it)).timestamp - (*it).timestamp;
                 if (dt <= 0.0) continue;
                 pim.integrateMeasurement(
-                    gtsam::Vector3(it->accX, it->accY, it->accZ),
-                    gtsam::Vector3(it->gyrX, it->gyrY, it->gyrZ), dt);
+                    gtsam::Vector3((*it).accX, (*it).accY, (*it).accZ),
+                    gtsam::Vector3((*it).gyrX, (*it).gyrY, (*it).gyrZ), dt);
             }
             pgGraph.add(gtsam::ImuFactor(P(i-1), V(i-1), P(i), V(i), bKey, pim));
         }
