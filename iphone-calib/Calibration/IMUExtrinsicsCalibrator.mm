@@ -8,6 +8,15 @@
 #include <Eigen/Dense>
 #include <Eigen/SVD>
 
+#include <gtsam/geometry/Rot3.h>
+#include <gtsam/inference/Symbol.h>
+#include <gtsam/nonlinear/CustomFactor.h>
+#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/nonlinear/PriorFactor.h>
+#include <gtsam/nonlinear/Values.h>
+#include <gtsam/base/numericalDerivative.h>
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -153,6 +162,8 @@ static const int kDefaultMinPairs = 30;
 
     if ((int)R_A.size() < _minPairsRequired) return nil;
 
+    const int n = (int)R_A.size();
+
     cv::Mat R_cam2imu, t_cam2imu;
     try {
         cv::calibrateHandEye(
@@ -166,11 +177,79 @@ static const int kDefaultMinPairs = 30;
         return nil;
     }
 
+    // -----------------------------------------------------------------------
+    // MARK: - GTSAM nonlinear refinement on SO(3)
+    // Tsai gives a good algebraic initial estimate; iterating on the full
+    // rotation manifold with Levenberg-Marquardt minimises the true nonlinear
+    // hand-eye residuals and produces a better-conditioned result.
+    // -----------------------------------------------------------------------
+    {
+        // Helper: cv::Mat (3×3 CV_64F) → gtsam::Rot3
+        auto toRot3 = [](const cv::Mat& R) {
+            Eigen::Matrix3d m;
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++)
+                    m(r, c) = R.at<double>(r, c);
+            return gtsam::Rot3(m);
+        };
+
+        const gtsam::Key xKey = gtsam::Symbol('x', 0);
+
+        gtsam::NonlinearFactorGraph graph;
+        gtsam::Values initial;
+
+        // Seed with the Tsai estimate.
+        gtsam::Rot3 X0 = toRot3(R_cam2imu);
+        initial.insert(xKey, X0);
+
+        // Soft prior — anchors the solution near the Tsai estimate when motion
+        // pairs are noisy or under-constrained (σ ≈ 28°).
+        graph.add(gtsam::PriorFactor<gtsam::Rot3>(
+            xKey, X0,
+            gtsam::noiseModel::Isotropic::Sigma(3, 0.5)));
+
+        // One hand-eye constraint per motion pair.
+        // Error: Logmap( R_A · X · R_B⁻¹ · X⁻¹ )  (zero when A·X = X·B)
+        auto dataNoise = gtsam::noiseModel::Isotropic::Sigma(3, 0.05);  // ~3°
+        for (int i = 0; i < n; i++) {
+            gtsam::Rot3 RA = toRot3(R_A[i]);
+            gtsam::Rot3 RB = toRot3(R_B[i]);
+
+            auto errFn = [RA, RB, xKey](
+                const gtsam::CustomFactor& /*cf*/,
+                const gtsam::Values& values,
+                const gtsam::JacobianVector* H) -> gtsam::Vector
+            {
+                const gtsam::Rot3 X = values.at<gtsam::Rot3>(xKey);
+                auto f = [RA, RB](const gtsam::Rot3& x) -> gtsam::Vector3 {
+                    return gtsam::Rot3::Logmap(
+                        RA.compose(x).compose(RB.inverse()).compose(x.inverse()));
+                };
+                if (H && !H->empty())
+                    (*const_cast<gtsam::JacobianVector*>(H))[0] =
+                        gtsam::numericalDerivative11<gtsam::Vector3, gtsam::Rot3>(f, X);
+                return f(X);
+            };
+            graph.add(gtsam::CustomFactor(dataNoise, {xKey}, errFn));
+        }
+
+        try {
+            gtsam::LevenbergMarquardtOptimizer opt(graph, initial);
+            gtsam::Values refined = opt.optimize();
+            gtsam::Matrix3 R_mat = refined.at<gtsam::Rot3>(xKey).matrix();
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++)
+                    R_cam2imu.at<double>(r, c) = R_mat(r, c);
+        } catch (const std::exception& e) {
+            NSLog(@"[IMUExtrinsicsCalibrator] GTSAM refinement failed: %s – using Tsai result",
+                  e.what());
+        }
+    }
+
     // Refine translation using Eigen least-squares:
     // For each motion pair i: t_A_i = R_cam2imu * t_B_i + (I - R_A_i) * t_cam2imu
     // => (I - R_A_i) * t_cam2imu = t_A_i - R_cam2imu * t_B_i
     // Stack equations and solve with SVD.
-    const int n = (int)R_A.size();
     Eigen::MatrixXd M(3*n, 3);
     Eigen::VectorXd b_vec(3*n);
 
@@ -210,6 +289,18 @@ static const int kDefaultMinPairs = 30;
     // Build result
     IMUExtrinsicsResult *result = [[IMUExtrinsicsResult alloc] init];
 
+    // Compute mean rotation residual: how well A·X = X·B holds for each pair.
+    // R_err = R_A[i] · R_cam2imu · R_B[i]ᵀ · R_cam2imuᵀ  (should be identity)
+    double sumResidDeg = 0.0;
+    for (int i = 0; i < n; i++) {
+        cv::Mat R_err = R_A[i] * R_cam2imu * R_B[i].t() * R_cam2imu.t();
+        cv::Mat rvec_err;
+        cv::Rodrigues(R_err, rvec_err);
+        sumResidDeg += cv::norm(rvec_err) * (180.0 / M_PI);
+    }
+    result.meanRotationResidualDeg = sumResidDeg / n;
+    result.pairsUsed = n;
+
     NSMutableArray<NSArray<NSNumber *> *> *rotArr = [NSMutableArray array];
     for (int r = 0; r < 3; r++) {
         NSMutableArray<NSNumber *> *row = [NSMutableArray array];
@@ -221,7 +312,7 @@ static const int kDefaultMinPairs = 30;
     NSMutableArray<NSNumber *> *transArr = [NSMutableArray array];
     for (int i = 0; i < 3; i++) [transArr addObject:@(t_cam2imu.at<double>(i,0))];
     result.translation = transArr;
-    result.method = @"Tsai + Eigen LS";
+    result.method = @"Tsai+GTSAM+EigenLS";
     return result;
 }
 

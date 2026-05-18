@@ -28,6 +28,23 @@ struct ContentView: View {
                     .opacity(1.0)
             }
 
+            // ── IMU live readings (shown while collecting in IMU mode) ─────
+            if coordinator.calibrationMode == .imuExtrinsics,
+               let sample = coordinator.latestIMUSample {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        IMUReadingsView(sample: sample)
+                            .frame(maxWidth: 230)
+                            .padding(.trailing, 14)
+                            .padding(.bottom, isLandscape ? 14 : 200)
+                    }
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+
             // ── HUD — portrait vs landscape ───────────────────────────────
             if isLandscape {
                 landscapeHUD

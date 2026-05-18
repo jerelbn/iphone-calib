@@ -1,10 +1,10 @@
 import CoreMotion
 import Foundation
 
-/// Reads raw device-motion data at 200 Hz and maintains a ring buffer of
-/// timestamped IMU samples. The timestamps are on the same monotonic clock as
-/// ARKit (`CACurrentMediaTime` / mach absolute time), so they can be compared
-/// directly to `ARFrame.timestamp`.
+/// Reads raw gyroscope and accelerometer data at 200 Hz and maintains a ring
+/// buffer of timestamped IMU samples. The timestamps are on the same monotonic
+/// clock as ARKit (`CACurrentMediaTime` / mach absolute time), so they can be
+/// compared directly to `ARFrame.timestamp`.
 final class IMUManager: ObservableObject {
 
     @Published private(set) var isRunning = false
@@ -26,33 +26,45 @@ final class IMUManager: ObservableObject {
     private var _head = 0   // index of the oldest element once the buffer is full
     private let lock = NSLock()
 
+    // Latest raw accelerometer reading (g), updated by the accel callback.
+    // Accessed only on `queue`, so no additional lock needed.
+    private var _latestAccel: SIMD3<Double> = .zero
+
     // Called on the IMU queue for each new sample.
     var onNewSample: ((IMUSample) -> Void)?
 
     // MARK: - Control
 
     func start() {
-        guard motionManager.isDeviceMotionAvailable else {
-            print("[IMUManager] Device motion not available")
+        guard motionManager.isAccelerometerAvailable, motionManager.isGyroAvailable else {
+            print("[IMUManager] Raw accelerometer/gyro not available")
             return
         }
-        motionManager.deviceMotionUpdateInterval = Self.updateInterval
-        motionManager.startDeviceMotionUpdates(
-            using: .xArbitraryZVertical,
-            to: queue
-        ) { [weak self] motion, error in
-            guard let self, let motion, error == nil else { return }
+
+        motionManager.accelerometerUpdateInterval = Self.updateInterval
+        motionManager.startAccelerometerUpdates(to: queue) { [weak self] data, error in
+            guard let self, let data, error == nil else { return }
+            // CMAccelerometerData reports in the direction of the gravitational
+            // field (z ≈ -1 g when face-up). Negate to obtain specific force
+            // (z ≈ +1 g when face-up), matching the ROS/Kalibr IMU convention.
+            self._latestAccel = SIMD3(
+                -data.acceleration.x,
+                -data.acceleration.y,
+                -data.acceleration.z)
+        }
+
+        motionManager.gyroUpdateInterval = Self.updateInterval
+        motionManager.startGyroUpdates(to: queue) { [weak self] data, error in
+            guard let self, let data, error == nil else { return }
+            // Convert accelerometer from g → m/s²
+            let accelMs2 = self._latestAccel * 9.80665
             let sample = IMUSample(
-                timestamp: motion.timestamp,
+                timestamp: data.timestamp,
                 gyroscope: SIMD3(
-                    motion.rotationRate.x,
-                    motion.rotationRate.y,
-                    motion.rotationRate.z),
-                accelerometer: SIMD3(
-                    // userAcceleration is in g; gravity is in g; combine and convert to m/s²
-                    (motion.userAcceleration.x + motion.gravity.x) * 9.80665,
-                    (motion.userAcceleration.y + motion.gravity.y) * 9.80665,
-                    (motion.userAcceleration.z + motion.gravity.z) * 9.80665)
+                    data.rotationRate.x,
+                    data.rotationRate.y,
+                    data.rotationRate.z),
+                accelerometer: accelMs2
             )
             self.lock.lock()
             if self._samples.count < Self.bufferCapacity {
@@ -65,11 +77,13 @@ final class IMUManager: ObservableObject {
             self.lock.unlock()
             self.onNewSample?(sample)
         }
+
         DispatchQueue.main.async { self.isRunning = true }
     }
 
     func stop() {
-        motionManager.stopDeviceMotionUpdates()
+        motionManager.stopAccelerometerUpdates()
+        motionManager.stopGyroUpdates()
         DispatchQueue.main.async { self.isRunning = false }
     }
 

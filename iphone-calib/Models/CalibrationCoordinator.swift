@@ -22,6 +22,11 @@ final class CalibrationCoordinator: ObservableObject {
             statusMessage    = calibrationMode == .cameraIntrinsics
                 ? "Ready — tap Capture to add images"
                 : "Ready — press Start to collect data"
+            if calibrationMode == .imuExtrinsics {
+                startIMUDisplay()
+            } else {
+                stopIMUDisplay()
+            }
         }
     }
     @Published var isCollecting   = false
@@ -38,6 +43,9 @@ final class CalibrationCoordinator: ObservableObject {
     // Results
     @Published var cameraResult: CameraCalibResultSwift?
     @Published var imuResult:    IMUExtrinsicsResultSwift?
+
+    /// Latest IMU sample, throttled to ~20 Hz for display during collection.
+    @Published var latestIMUSample: IMUSample?
 
     var hasResults: Bool  { cameraResult != nil || imuResult != nil }
     var requiredCount: Int {
@@ -60,6 +68,9 @@ final class CalibrationCoordinator: ObservableObject {
     /// Throttle live ChArUco detection to ~10 fps so OpenCV does not run every camera frame.
     private var lastDetectionTime: TimeInterval = 0
     private static let detectionInterval: TimeInterval = 0.10   // 100 ms ≈ 10 fps
+    /// Throttle IMU display updates to ~20 Hz.
+    private var lastIMUDisplayTime: TimeInterval = 0
+    private static let imuDisplayInterval: TimeInterval = 0.05  // 50 ms ≈ 20 fps
 
     // MARK: - Sensor infrastructure
 
@@ -109,6 +120,17 @@ final class CalibrationCoordinator: ObservableObject {
             detectionOverlay = nil
 
         case .imuExtrinsics:
+            // Always show live board detection overlay at ~10 fps so the user can
+            // see the board is being tracked, even before collection starts.
+            let now = CACurrentMediaTime()
+            if now - lastDetectionTime >= Self.detectionInterval {
+                lastDetectionTime = now
+                let points = cameraCalibrator
+                    .detectedNormalizedPoints(fromFrame: frame.cameraImage)
+                    .map(\.cgPointValue)
+                arManager.previewView.updateDetectedPoints(points)
+            }
+
             guard isCollecting else { return }
             totalFrameCount += 1
             // Use ARKit intrinsics (or stored camera-calib result if available)
@@ -143,13 +165,35 @@ final class CalibrationCoordinator: ObservableObject {
 
     func startCollection() {
         isCollecting = true
-        imuManager.start()
+        // IMU is already running from startIMUDisplay(); no restart needed.
         statusMessage = "Collecting data…"
     }
 
     func stopCollection() {
         isCollecting = false
+        // Keep IMU running so live readings remain visible after stopping.
         statusMessage = "Stopped. \(detectedCount) samples collected. Tap Calibrate."
+    }
+
+    // MARK: - IMU display helpers
+
+    private func startIMUDisplay() {
+        imuManager.onNewSample = { [weak self] sample in
+            guard let self else { return }
+            let now = CACurrentMediaTime()
+            guard now - self.lastIMUDisplayTime >= Self.imuDisplayInterval else { return }
+            self.lastIMUDisplayTime = now
+            Task { @MainActor [weak self] in
+                self?.latestIMUSample = sample
+            }
+        }
+        imuManager.start()
+    }
+
+    private func stopIMUDisplay() {
+        imuManager.onNewSample = nil
+        latestIMUSample = nil
+        imuManager.stop()
     }
 
     /// Capture the current camera frame and accumulate its corners for intrinsic calibration.
@@ -186,12 +230,16 @@ final class CalibrationCoordinator: ObservableObject {
             ? "Ready — tap Capture to add images"
             : "Ready — press Start to collect data"
 
+        stopIMUDisplay()
         cameraCalibrator.reset()
         imuCalibrator.reset()
         imuManager.reset()
         sensorSync.reset()
         arManager.reset()
         arManager.start()   // restart preview
+        if calibrationMode == .imuExtrinsics {
+            startIMUDisplay()
+        }
     }
 
     func runCalibration() {
@@ -225,7 +273,9 @@ final class CalibrationCoordinator: ObservableObject {
                     guard let self else { return }
                     if let r = result {
                         self.imuResult = IMUExtrinsicsResultSwift(from: r)
-                        self.statusMessage = "IMU extrinsics calibration complete ✓"
+                        self.statusMessage = String(
+                            format: "IMU extrinsics calibrated ✓  residual %.2f°  (%d pairs)",
+                            r.meanRotationResidualDeg, r.pairsUsed)
                     } else {
                         self.statusMessage = "Calibration failed — move device more"
                     }

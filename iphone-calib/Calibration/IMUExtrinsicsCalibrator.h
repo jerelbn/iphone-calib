@@ -25,6 +25,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// Name of the hand-eye method used.
 @property (nonatomic, copy) NSString *method;
 
+/// Mean angular residual of the hand-eye equation (A·X = X·B) across all
+/// motion pairs, expressed in degrees.  Lower is better; < 2° is excellent.
+@property (nonatomic, assign) double meanRotationResidualDeg;
+
+/// Number of relative-motion pairs that passed the excitation filter and were
+/// used in the final hand-eye solve.
+@property (nonatomic, assign) NSInteger pairsUsed;
+
 @end
 
 // ---------------------------------------------------------------------------

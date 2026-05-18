@@ -74,11 +74,17 @@ struct IMUExtrinsicsResultSwift {
     /// 3×1 translation (metres) from camera origin to IMU origin, expressed in IMU frame.
     let translation: [Double]
     let method: String
+    /// Mean angular residual of the hand-eye equation in degrees. Lower is better.
+    let meanRotationResidualDeg: Double
+    /// Number of motion pairs used in the final solve.
+    let pairsUsed: Int
 
     init(from objc: IMUExtrinsicsResult) {
-        rotation    = objc.rotation.map { $0.map { $0.doubleValue } }
-        translation = objc.translation.map { $0.doubleValue }
-        method      = objc.method
+        rotation                 = objc.rotation.map { $0.map { $0.doubleValue } }
+        translation              = objc.translation.map { $0.doubleValue }
+        method                   = objc.method
+        meanRotationResidualDeg  = objc.meanRotationResidualDeg
+        pairsUsed                = Int(objc.pairsUsed)
     }
 }
 

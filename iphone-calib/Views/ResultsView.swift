@@ -154,8 +154,18 @@ private struct IMUResultSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("IMU Extrinsics  [\(result.method)]", systemImage: "gyroscope")
-                .font(.headline)
+            // Header with quality badge
+            HStack(alignment: .firstTextBaseline) {
+                Label("IMU Extrinsics  [\(result.method)]", systemImage: "gyroscope")
+                    .font(.headline)
+                Spacer()
+                qualityBadge
+            }
+
+            Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 3) {
+                gridRow("Rot. residual", value: result.meanRotationResidualDeg, unit: "°")
+                gridRow("Pairs used",   value: Double(result.pairsUsed),        unit: "")
+            }
 
             Text("R  (camera → IMU frame)")
                 .font(.caption)
@@ -178,6 +188,38 @@ private struct IMUResultSection: View {
                 .map { String(format: "%+.5f", $0) }
                 .joined(separator: "   "))
                 .font(.caption2.monospaced())
+        }
+    }
+
+    // MARK: Quality badge
+
+    private var qualityBadge: some View {
+        let (label, color) = Self.qualityInfo(residualDeg: result.meanRotationResidualDeg)
+        return Text(label)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.18), in: Capsule())
+    }
+
+    private static func qualityInfo(residualDeg: Double) -> (String, Color) {
+        switch residualDeg {
+        case ..<2.0:  return ("Excellent", .green)
+        case ..<5.0:  return ("Good",      .teal)
+        case ..<10.0: return ("Fair",      .yellow)
+        default:      return ("Poor",      .red)
+        }
+    }
+
+    private func gridRow(_ label: String, value: Double, unit: String) -> some View {
+        GridRow {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(String(format: "%.2f", value) + (unit.isEmpty ? "" : " \(unit)"))
+                .font(.caption2.monospaced())
+                .gridColumnAlignment(.trailing)
         }
     }
 }
