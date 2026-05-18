@@ -66,7 +66,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Append raw IMU samples to the internal buffer.
 - (void)addIMUSamples:(NSArray<IMUSampleObjC *> *)samples;
 
-/// Run hand-eye calibration (Tsai method) and return the result.
+/// Run two-phase IMU-camera extrinsic calibration and return the result.
+/// Phase 1: optimises all camera Pose3 nodes jointly using gtsam::ImuFactor
+/// (body_P_sensor = Rx(π)) with board-detection priors — this smooths poses
+/// using full IMU preintegration (both gyro and accelerometer, g=0).
+/// Phase 2: runs Pose3 hand-eye optimisation on the refined poses, seeded
+/// from the known Rx(180°) prior, to produce the final T_cam2imu extrinsic.
 /// Returns nil when fewer than minPairsRequired pairs are available.
 - (nullable IMUExtrinsicsResult *)calibrate;
 

@@ -1,15 +1,16 @@
 #import "IMUExtrinsicsCalibrator.h"
 
 #include <opencv2/core.hpp>
-#include <opencv2/calib3d.hpp>
 
 // Eigen is header-only; the Xcode HEADER_SEARCH_PATHS setting points to the
 // Eigen/ directory at the repo root.
 #include <Eigen/Dense>
-#include <Eigen/SVD>
 
+#include <gtsam/geometry/Pose3.h>
 #include <gtsam/geometry/Rot3.h>
 #include <gtsam/inference/Symbol.h>
+#include <gtsam/navigation/ImuBias.h>
+#include <gtsam/navigation/ImuFactor.h>
 #include <gtsam/nonlinear/CustomFactor.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
@@ -86,36 +87,34 @@ static const int kDefaultMinPairs = 30;
 }
 
 // ---------------------------------------------------------------------------
-// MARK: - Gyroscope integration
+// MARK: - IMU preintegration (rotation)
 // ---------------------------------------------------------------------------
 
-/// Integrate gyroscope samples in [t_start, t_end] using the trapezoidal rule
-/// and return the incremental rotation matrix (3×3, CV_64F).
-- (cv::Mat)integrateGyroFrom:(double)t_start to:(double)t_end {
-    // Collect samples in window (already sorted).
-    std::vector<IMUSampleObjC *> window;
-    for (IMUSampleObjC *s : _imuSamples) {
-        if (s.timestamp >= t_start && s.timestamp <= t_end)
-            window.push_back(s);
-    }
-    if (window.size() < 2)
-        return cv::Mat::eye(3, 3, CV_64F);
+/// Preintegrate IMU samples in [t_start, t_end] using GTSAM PreintegratedImuMeasurements
+/// and return the incremental rotation deltaRij.
+static gtsam::Rot3 preintegrateRotation(
+    const std::vector<IMUSampleObjC *>& allSamples,
+    double t_start, double t_end,
+    const boost::shared_ptr<gtsam::PreintegrationParams>& params)
+{
+    // Binary-search for the window [t_start, t_end] (samples are sorted).
+    auto cmpLo = [](IMUSampleObjC *s, double t) { return s.timestamp < t; };
+    auto cmpHi = [](double t, IMUSampleObjC *s) { return t < s.timestamp; };
+    auto beg = std::lower_bound(allSamples.begin(), allSamples.end(), t_start, cmpLo);
+    auto end = std::upper_bound(allSamples.begin(), allSamples.end(), t_end,   cmpHi);
 
-    cv::Mat R = cv::Mat::eye(3, 3, CV_64F);
-    for (size_t i = 1; i < window.size(); i++) {
-        const double dt = window[i].timestamp - window[i-1].timestamp;
+    if (std::distance(beg, end) < 2)
+        return gtsam::Rot3();  // identity — not enough samples
+
+    gtsam::PreintegratedImuMeasurements pim(params, gtsam::imuBias::ConstantBias());
+    for (auto it = beg; std::next(it) != end; ++it) {
+        const double dt = std::next(it)->timestamp - it->timestamp;
         if (dt <= 0.0) continue;
-        // Mid-point angular velocity
-        const double wx = (window[i].gyrX + window[i-1].gyrX) * 0.5 * dt;
-        const double wy = (window[i].gyrY + window[i-1].gyrY) * 0.5 * dt;
-        const double wz = (window[i].gyrZ + window[i-1].gyrZ) * 0.5 * dt;
-
-        cv::Mat rvec = (cv::Mat_<double>(3,1) << wx, wy, wz);
-        cv::Mat dR;
-        cv::Rodrigues(rvec, dR);
-        R = R * dR;
+        const gtsam::Vector3 acc (it->accX,  it->accY,  it->accZ);
+        const gtsam::Vector3 gyro(it->gyrX,  it->gyrY,  it->gyrZ);
+        pim.integrateMeasurement(acc, gyro, dt);
     }
-    return R;
+    return pim.deltaRij();
 }
 
 // ---------------------------------------------------------------------------
@@ -126,193 +125,231 @@ static const int kDefaultMinPairs = 30;
     const int nPoses = (int)_R_board2cam.size();
     if (nPoses < _minPairsRequired + 1) return nil;
 
-    // Build relative-motion pairs for hand-eye calibration.
+    // Binary-search helpers (samples are kept sorted).
+    auto cmpLo = [](IMUSampleObjC *s, double t) { return s.timestamp < t; };
+    auto cmpHi = [](double t, IMUSampleObjC *s) { return t < s.timestamp; };
+
+    // Key helpers
+    auto P = [](int i) -> gtsam::Key { return gtsam::Symbol('p', i); };
+    auto V = [](int i) -> gtsam::Key { return gtsam::Symbol('v', i); };
+    const gtsam::Key bKey = gtsam::Symbol('b', 0);
+    const gtsam::Key xKey = gtsam::Symbol('x', 0);
+
+    // Helper: cv::Mats → Pose3 (board→camera)
+    auto toPose3 = [&](int i) {
+        Eigen::Matrix3d Rm; Eigen::Vector3d tm;
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++) Rm(r,c) = _R_board2cam[i].at<double>(r,c);
+            tm(r) = _t_board2cam[i].at<double>(r, 0);
+        }
+        return gtsam::Pose3(gtsam::Rot3(Rm), gtsam::Point3(tm));
+    };
+
+    // -----------------------------------------------------------------------
+    // MARK: - Phase 1 — Camera pose graph with ImuFactor
     //
-    // Hand-eye convention used here:
-    //   A  = relative motion of the "gripper"  → integrated IMU rotation
-    //   B  = relative motion of the "target"   → relative camera board-pose
+    // Variables : {Pose3 cam_pose[i], Vector3 vel[i], imuBias bias}
+    // Body frame : camera.   Sensor frame : IMU.
+    // body_P_sensor = Pose3(Rx(π), 0) — known rotation prior (Rx(π) is self-
+    //                 inverse so body_P_sensor = X_known = X_known^{-1}).
+    // g = 0 avoids gravity-direction ambiguity in the board/world frame.
+    // Camera priors from board detection anchor absolute pose; ImuFactor
+    // constrains inter-frame consistency via full preintegration.
+    // -----------------------------------------------------------------------
+    auto pgParams = boost::make_shared<gtsam::PreintegrationParams>(
+        gtsam::Vector3::Zero());  // g = 0
+    pgParams->setGyroscopeCovariance(Eigen::Matrix3d::Identity() * 1e-4);
+    pgParams->setAccelerometerCovariance(Eigen::Matrix3d::Identity() * 1e-2);
+    pgParams->setIntegrationCovariance(Eigen::Matrix3d::Identity() * 1e-8);
+    pgParams->setBodyPSensor(                                     // IMU in camera body frame
+        gtsam::Pose3(gtsam::Rot3::Rx(M_PI), gtsam::Point3::Zero()));
+
+    gtsam::NonlinearFactorGraph pgGraph;
+    gtsam::Values               pgInitial;
+
+    const gtsam::imuBias::ConstantBias zeroBias;
+    const gtsam::Vector3               zeroVel = gtsam::Vector3::Zero();
+
+    // Bias prior (zero-mean, loose).
+    pgInitial.insert(bKey, zeroBias);
+    pgGraph.add(gtsam::PriorFactor<gtsam::imuBias::ConstantBias>(
+        bKey, zeroBias,
+        gtsam::noiseModel::Diagonal::Sigmas(
+            (gtsam::Vector6() << 1e-3, 1e-3, 1e-3, 1e-2, 1e-2, 1e-2).finished())));
+
+    // Initial velocity prior (quasi-static assumption).
+    pgInitial.insert(V(0), zeroVel);
+    pgGraph.add(gtsam::PriorFactor<gtsam::Vector3>(
+        V(0), zeroVel,
+        gtsam::noiseModel::Isotropic::Sigma(3, 0.1)));
+
+    // Camera pose prior noise: ~0.6° rotation, ~5 mm position.
+    auto camNoise = gtsam::noiseModel::Diagonal::Sigmas(
+        (gtsam::Vector6() << 0.01, 0.01, 0.01, 0.005, 0.005, 0.005).finished());
+
+    for (int i = 0; i < nPoses; i++) {
+        // T_WC_i = camera body pose in world (board) frame.
+        // C_i = Pose3(R_board2cam, t_board2cam) maps board→camera,
+        // so T_WC_i = C_i.inverse() places the camera in board-world.
+        const gtsam::Pose3 T_WC_i = toPose3(i).inverse();
+        pgInitial.insert(P(i), T_WC_i);
+        pgGraph.add(gtsam::PriorFactor<gtsam::Pose3>(P(i), T_WC_i, camNoise));
+
+        if (i > 0) {
+            pgInitial.insert(V(i), zeroVel);
+
+            // Preintegrate IMU samples in (t_{i-1}, t_i] in camera body frame
+            // (body_P_sensor handles the IMU→camera rotation).
+            gtsam::PreintegratedImuMeasurements pim(pgParams, zeroBias);
+            auto beg = std::lower_bound(_imuSamples.begin(), _imuSamples.end(),
+                                        _poseTimestamps[i-1], cmpLo);
+            auto end = std::upper_bound(_imuSamples.begin(), _imuSamples.end(),
+                                        _poseTimestamps[i],   cmpHi);
+            for (auto it = beg; std::next(it) != end; ++it) {
+                const double dt = std::next(it)->timestamp - it->timestamp;
+                if (dt <= 0.0) continue;
+                pim.integrateMeasurement(
+                    gtsam::Vector3(it->accX, it->accY, it->accZ),
+                    gtsam::Vector3(it->gyrX, it->gyrY, it->gyrZ), dt);
+            }
+            pgGraph.add(gtsam::ImuFactor(P(i-1), V(i-1), P(i), V(i), bKey, pim));
+        }
+    }
+
+    // Optimize — falls back to raw board poses on failure.
+    std::vector<gtsam::Pose3> refinedCamPoses(nPoses);
+    try {
+        gtsam::Values pgResult =
+            gtsam::LevenbergMarquardtOptimizer(pgGraph, pgInitial).optimize();
+        for (int i = 0; i < nPoses; i++)
+            refinedCamPoses[i] = pgResult.at<gtsam::Pose3>(P(i));
+    } catch (const std::exception& e) {
+        NSLog(@"[IMUExtrinsicsCalibrator] Pose graph failed: %s – using raw detections",
+              e.what());
+        for (int i = 0; i < nPoses; i++)
+            refinedCamPoses[i] = toPose3(i).inverse();
+    }
+
+    // -----------------------------------------------------------------------
+    // MARK: - Phase 2 — Pose3 hand-eye on refined camera poses
     //
-    // cv::calibrateHandEye solves:  A * X = X * B
-    // where X = R_cam2imu (the camera-to-IMU rotation).
-    std::vector<cv::Mat> R_A, t_A;   // IMU (gripper) relative motions
-    std::vector<cv::Mat> R_B, t_B;   // camera (target) relative motions
+    // A = IMU relative rotation (raw sensor frame, no body_P_sensor)
+    // B = camera relative Pose3 derived from refined T_WC poses
+    // X = T_cam2imu  (Pose3, SE(3) manifold), seeded from Rx(π)
+    //
+    // Error per pair:  Logmap6( A · X · B⁻¹ · X⁻¹ )  → 0 when A·X = X·B
+    // -----------------------------------------------------------------------
+    auto heParams = boost::make_shared<gtsam::PreintegrationParams>(
+        gtsam::Vector3::Zero());  // g = 0, raw IMU frame
+    heParams->setGyroscopeCovariance(Eigen::Matrix3d::Identity() * 1e-4);
+    heParams->setAccelerometerCovariance(Eigen::Matrix3d::Identity() * 1e-2);
+    heParams->setIntegrationCovariance(Eigen::Matrix3d::Identity() * 1e-8);
+    // No body_P_sensor → deltaRij is in the raw IMU sensor frame.
+
+    std::vector<gtsam::Rot3>  gRA;
+    std::vector<gtsam::Pose3> gB;
 
     for (int i = 0; i + 1 < nPoses; i++) {
-        // Camera relative rotation:  R_i+1 * R_i^T
-        cv::Mat R_cam_rel = _R_board2cam[i+1] * _R_board2cam[i].t();
-        cv::Mat t_cam_rel = _t_board2cam[i+1] - R_cam_rel * _t_board2cam[i];
+        // Camera relative motion from refined world poses.
+        // C_i = T_WC_i^{-1} (board→camera).
+        // B_i = C_{i+1} · C_i^{-1} = relative camera motion (board-fixed ref).
+        const gtsam::Pose3 B_i =
+            refinedCamPoses[i+1].inverse().compose(refinedCamPoses[i]);
 
-        // IMU relative rotation from gyro integration
-        cv::Mat R_imu_rel = [self integrateGyroFrom:_poseTimestamps[i]
-                                                 to:_poseTimestamps[i+1]];
+        // IMU relative rotation in IMU sensor frame.
+        const gtsam::Rot3 RA =
+            preintegrateRotation(_imuSamples, _poseTimestamps[i],
+                                 _poseTimestamps[i+1], heParams);
 
-        // Filter out near-zero rotations (insufficient excitation).
-        cv::Mat rvec_cam, rvec_imu;
-        cv::Rodrigues(R_cam_rel, rvec_cam);
-        cv::Rodrigues(R_imu_rel, rvec_imu);
-        const double angle_cam = cv::norm(rvec_cam);
-        const double angle_imu = cv::norm(rvec_imu);
-        if (angle_cam < 0.05 || angle_imu < 0.05) continue;  // < ~3°, skip
+        // Excitation filter: skip near-zero motions (< ~3°).
+        if (gtsam::Rot3::Logmap(B_i.rotation()).norm() < 0.05) continue;
+        if (gtsam::Rot3::Logmap(RA).norm()               < 0.05) continue;
 
-        R_A.push_back(R_imu_rel);
-        t_A.push_back(cv::Mat::zeros(3, 1, CV_64F));   // gyro only → no translation
-        R_B.push_back(R_cam_rel);
-        t_B.push_back(t_cam_rel);
+        gRA.push_back(RA);
+        gB.push_back(B_i);
     }
 
-    if ((int)R_A.size() < _minPairsRequired) return nil;
+    const int n = (int)gRA.size();
+    if (n < _minPairsRequired) return nil;
 
-    const int n = (int)R_A.size();
+    gtsam::NonlinearFactorGraph heGraph;
+    gtsam::Values               heInitial;
 
-    cv::Mat R_cam2imu, t_cam2imu;
-    try {
-        cv::calibrateHandEye(
-            R_A, t_A,
-            R_B, t_B,
-            R_cam2imu, t_cam2imu,
-            cv::CALIB_HAND_EYE_TSAI
-        );
-    } catch (const cv::Exception &e) {
-        NSLog(@"[IMUExtrinsicsCalibrator] calibrateHandEye failed: %s", e.what());
-        return nil;
-    }
+    const gtsam::Pose3 X0(gtsam::Rot3::Rx(M_PI), gtsam::Point3(0, 0, 0));
+    heInitial.insert(xKey, X0);
 
-    // -----------------------------------------------------------------------
-    // MARK: - GTSAM nonlinear refinement on SO(3)
-    // Tsai gives a good algebraic initial estimate; iterating on the full
-    // rotation manifold with Levenberg-Marquardt minimises the true nonlinear
-    // hand-eye residuals and produces a better-conditioned result.
-    // -----------------------------------------------------------------------
-    {
-        // Helper: cv::Mat (3×3 CV_64F) → gtsam::Rot3
-        auto toRot3 = [](const cv::Mat& R) {
-            Eigen::Matrix3d m;
-            for (int r = 0; r < 3; r++)
-                for (int c = 0; c < 3; c++)
-                    m(r, c) = R.at<double>(r, c);
-            return gtsam::Rot3(m);
-        };
+    // Prior: tight rotation (known ~Rx(180°), σ ≈ 6°), loose translation.
+    heGraph.add(gtsam::PriorFactor<gtsam::Pose3>(
+        xKey, X0,
+        gtsam::noiseModel::Diagonal::Sigmas(
+            (gtsam::Vector6() << 0.1, 0.1, 0.1, 0.5, 0.5, 0.5).finished())));
 
-        const gtsam::Key xKey = gtsam::Symbol('x', 0);
-
-        gtsam::NonlinearFactorGraph graph;
-        gtsam::Values initial;
-
-        // Seed with the Tsai estimate.
-        gtsam::Rot3 X0 = toRot3(R_cam2imu);
-        initial.insert(xKey, X0);
-
-        // Soft prior — anchors the solution near the Tsai estimate when motion
-        // pairs are noisy or under-constrained (σ ≈ 28°).
-        graph.add(gtsam::PriorFactor<gtsam::Rot3>(
-            xKey, X0,
-            gtsam::noiseModel::Isotropic::Sigma(3, 0.5)));
-
-        // One hand-eye constraint per motion pair.
-        // Error: Logmap( R_A · X · R_B⁻¹ · X⁻¹ )  (zero when A·X = X·B)
-        auto dataNoise = gtsam::noiseModel::Isotropic::Sigma(3, 0.05);  // ~3°
-        for (int i = 0; i < n; i++) {
-            gtsam::Rot3 RA = toRot3(R_A[i]);
-            gtsam::Rot3 RB = toRot3(R_B[i]);
-
-            auto errFn = [RA, RB, xKey](
-                const gtsam::CustomFactor& /*cf*/,
-                const gtsam::Values& values,
-                const gtsam::JacobianVector* H) -> gtsam::Vector
-            {
-                const gtsam::Rot3 X = values.at<gtsam::Rot3>(xKey);
-                auto f = [RA, RB](const gtsam::Rot3& x) -> gtsam::Vector3 {
-                    return gtsam::Rot3::Logmap(
-                        RA.compose(x).compose(RB.inverse()).compose(x.inverse()));
-                };
-                if (H && !H->empty())
-                    (*const_cast<gtsam::JacobianVector*>(H))[0] =
-                        gtsam::numericalDerivative11<gtsam::Vector3, gtsam::Rot3>(f, X);
-                return f(X);
-            };
-            graph.add(gtsam::CustomFactor(dataNoise, {xKey}, errFn));
-        }
-
-        try {
-            gtsam::LevenbergMarquardtOptimizer opt(graph, initial);
-            gtsam::Values refined = opt.optimize();
-            gtsam::Matrix3 R_mat = refined.at<gtsam::Rot3>(xKey).matrix();
-            for (int r = 0; r < 3; r++)
-                for (int c = 0; c < 3; c++)
-                    R_cam2imu.at<double>(r, c) = R_mat(r, c);
-        } catch (const std::exception& e) {
-            NSLog(@"[IMUExtrinsicsCalibrator] GTSAM refinement failed: %s – using Tsai result",
-                  e.what());
-        }
-    }
-
-    // Refine translation using Eigen least-squares:
-    // For each motion pair i: t_A_i = R_cam2imu * t_B_i + (I - R_A_i) * t_cam2imu
-    // => (I - R_A_i) * t_cam2imu = t_A_i - R_cam2imu * t_B_i
-    // Stack equations and solve with SVD.
-    Eigen::MatrixXd M(3*n, 3);
-    Eigen::VectorXd b_vec(3*n);
-
-    Eigen::Matrix3d R_x;
-    for (int r = 0; r < 3; r++)
-        for (int c = 0; c < 3; c++)
-            R_x(r,c) = R_cam2imu.at<double>(r,c);
+    auto dataNoise = gtsam::noiseModel::Diagonal::Sigmas(
+        (gtsam::Vector6() << 0.05, 0.05, 0.05, 0.1, 0.1, 0.1).finished());
 
     for (int i = 0; i < n; i++) {
-        Eigen::Matrix3d Ra, Rb;
-        Eigen::Vector3d ta, tb;
-        for (int r = 0; r < 3; r++) {
-            for (int c = 0; c < 3; c++) {
-                Ra(r,c) = R_A[i].at<double>(r,c);
-                Rb(r,c) = R_B[i].at<double>(r,c);
-            }
-            ta(r) = t_A[i].at<double>(r,0);
-            tb(r) = t_B[i].at<double>(r,0);
-        }
-        M.block<3,3>(3*i, 0) = Eigen::Matrix3d::Identity() - Ra;
-        b_vec.segment<3>(3*i) = ta - R_x * tb;
+        const gtsam::Pose3 A_i(gRA[i], gtsam::Point3::Zero());
+        const gtsam::Pose3 B_i = gB[i];
+
+        auto errFn = [A_i, B_i, xKey](
+            const gtsam::CustomFactor& /*cf*/,
+            const gtsam::Values& values,
+            const gtsam::JacobianVector* H) -> gtsam::Vector
+        {
+            const gtsam::Pose3 X = values.at<gtsam::Pose3>(xKey);
+            auto f = [A_i, B_i](const gtsam::Pose3& x) -> gtsam::Vector6 {
+                return gtsam::Pose3::Logmap(
+                    A_i.compose(x).compose(B_i.inverse()).compose(x.inverse()));
+            };
+            if (H && !H->empty())
+                (*const_cast<gtsam::JacobianVector*>(H))[0] =
+                    gtsam::numericalDerivative11<gtsam::Vector6, gtsam::Pose3>(f, X);
+            return f(X);
+        };
+        heGraph.add(gtsam::CustomFactor(dataNoise, {xKey}, errFn));
     }
 
-    // Solve M * t = b_vec (overdetermined, least-squares via SVD)
-    Eigen::Vector3d t_refined = M.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV)
-                                  .solve(b_vec);
-
-    // If gyro-only t_A is all zeros, the translation will be poorly conditioned;
-    // fall back to the OpenCV estimate in that case.
-    const bool use_refined = (t_refined.norm() < 0.5);  // sanity: < 50 cm
-    for (int i = 0; i < 3; i++) {
-        t_cam2imu.at<double>(i, 0) = use_refined
-            ? t_refined(i)
-            : t_cam2imu.at<double>(i, 0);
+    gtsam::Pose3 X_opt = X0;
+    try {
+        X_opt = gtsam::LevenbergMarquardtOptimizer(heGraph, heInitial)
+                    .optimize().at<gtsam::Pose3>(xKey);
+    } catch (const std::exception& e) {
+        NSLog(@"[IMUExtrinsicsCalibrator] Hand-eye optimisation failed: %s – using Rx(π)",
+              e.what());
     }
 
-    // Build result
+    // -----------------------------------------------------------------------
+    // MARK: - Build result
+    // -----------------------------------------------------------------------
     IMUExtrinsicsResult *result = [[IMUExtrinsicsResult alloc] init];
 
-    // Compute mean rotation residual: how well A·X = X·B holds for each pair.
-    // R_err = R_A[i] · R_cam2imu · R_B[i]ᵀ · R_cam2imuᵀ  (should be identity)
+    // Mean rotation residual of the hand-eye equation.
     double sumResidDeg = 0.0;
     for (int i = 0; i < n; i++) {
-        cv::Mat R_err = R_A[i] * R_cam2imu * R_B[i].t() * R_cam2imu.t();
-        cv::Mat rvec_err;
-        cv::Rodrigues(R_err, rvec_err);
-        sumResidDeg += cv::norm(rvec_err) * (180.0 / M_PI);
+        const gtsam::Rot3 err =
+            gRA[i].compose(X_opt.rotation())
+                  .compose(gB[i].rotation().inverse())
+                  .compose(X_opt.rotation().inverse());
+        sumResidDeg += gtsam::Rot3::Logmap(err).norm() * (180.0 / M_PI);
     }
     result.meanRotationResidualDeg = sumResidDeg / n;
     result.pairsUsed = n;
 
+    const gtsam::Matrix3 R_mat = X_opt.rotation().matrix();
+    const gtsam::Vector3 t_vec = X_opt.translation();
+
     NSMutableArray<NSArray<NSNumber *> *> *rotArr = [NSMutableArray array];
     for (int r = 0; r < 3; r++) {
         NSMutableArray<NSNumber *> *row = [NSMutableArray array];
-        for (int c = 0; c < 3; c++) [row addObject:@(R_cam2imu.at<double>(r,c))];
+        for (int c = 0; c < 3; c++) [row addObject:@(R_mat(r,c))];
         [rotArr addObject:row];
     }
     result.rotation = rotArr;
 
     NSMutableArray<NSNumber *> *transArr = [NSMutableArray array];
-    for (int i = 0; i < 3; i++) [transArr addObject:@(t_cam2imu.at<double>(i,0))];
+    for (int i = 0; i < 3; i++) [transArr addObject:@(t_vec(i))];
     result.translation = transArr;
-    result.method = @"Tsai+GTSAM+EigenLS";
+    result.method = @"PoseGraph-ImuFactor+HandEye-Pose3";
     return result;
 }
 
