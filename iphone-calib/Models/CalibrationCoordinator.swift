@@ -46,9 +46,10 @@ final class CalibrationCoordinator: ObservableObject {
     // MARK: - Internal frame cache
 
     private var lastFrame: SyncedFrame?
-    /// Throttle live ChArUco detection to ~10 fps so OpenCV does not run every camera frame.
-    private var lastDetectionTime: TimeInterval = 0
-    private static let detectionInterval: TimeInterval = 0.10   // 100 ms ≈ 10 fps
+    /// Serial queue for all OpenCV calibrator calls — keeps CameraCalibrator single-threaded.
+    private let detectionQueue = DispatchQueue(label: "com.iphone-calib.detection", qos: .userInitiated)
+    /// True while a background detection is in flight; incoming frames are dropped until it completes.
+    private var detectionInFlight = false
     /// Throttle IMU display updates to ~20 Hz.
     private var lastIMUDisplayTime: TimeInterval = 0
     private static let imuDisplayInterval: TimeInterval = 0.05  // 50 ms ≈ 20 fps
@@ -85,17 +86,23 @@ final class CalibrationCoordinator: ObservableObject {
     }
 
     private func handleFrame(_ frame: SyncedFrame) {
-        // Always cache the latest frame.
         lastFrame = frame
         totalFrameCount += 1
-        // Run OpenCV detection only at ~10 fps to keep the CPU cool.
-        let now = CACurrentMediaTime()
-        guard now - lastDetectionTime >= Self.detectionInterval else { return }
-        lastDetectionTime = now
-        let points = cameraCalibrator
-            .detectedNormalizedPoints(fromFrame: frame.cameraImage)
-            .map(\.cgPointValue)
-        arManager.previewView.updateDetectedPoints(points)
+        // Drop frame if the previous detection hasn't finished yet.
+        guard !detectionInFlight else { return }
+        detectionInFlight = true
+        let pixelBuffer = frame.cameraImage
+        let calibrator = cameraCalibrator
+        let previewView = arManager.previewView
+        detectionQueue.async {
+            let points = calibrator
+                .detectedNormalizedPoints(fromFrame: pixelBuffer)
+                .map(\.cgPointValue)
+            DispatchQueue.main.async { [weak self] in
+                self?.detectionInFlight = false
+                previewView.updateDetectedPoints(points)
+            }
+        }
     }
 
     // MARK: - IMU display helpers
@@ -133,17 +140,25 @@ final class CalibrationCoordinator: ObservableObject {
             statusMessage = "No frame available — point the camera at the board"
             return
         }
-        let accepted = cameraCalibrator.processFrame(frame.cameraImage)
-        if accepted {
-            detectedCount = Int(cameraCalibrator.detectedFrameCount)
-            let needed = requiredCount
-            if detectedCount < needed {
-                statusMessage = "Captured \(detectedCount) image\(detectedCount == 1 ? "" : "s") — need \(needed - detectedCount) more"
-            } else {
-                statusMessage = "Captured \(detectedCount) images — tap Calibrate when ready"
+        let pixelBuffer = frame.cameraImage
+        let calibrator = cameraCalibrator
+        detectionQueue.async {
+            let accepted = calibrator.processFrame(pixelBuffer)
+            let count = Int(calibrator.detectedFrameCount)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if accepted {
+                    self.detectedCount = count
+                    let needed = self.requiredCount
+                    if self.detectedCount < needed {
+                        self.statusMessage = "Captured \(self.detectedCount) image\(self.detectedCount == 1 ? "" : "s") — need \(needed - self.detectedCount) more"
+                    } else {
+                        self.statusMessage = "Captured \(self.detectedCount) images — tap Calibrate when ready"
+                    }
+                } else {
+                    self.statusMessage = "Board not detected — reposition and try again"
+                }
             }
-        } else {
-            statusMessage = "Board not detected — reposition and try again"
         }
     }
 
