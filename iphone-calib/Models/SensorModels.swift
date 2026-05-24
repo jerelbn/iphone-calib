@@ -42,6 +42,7 @@ struct CameraIntrinsics {
 enum CalibrationMode: String, CaseIterable, Hashable {
     case cameraIntrinsics = "Camera Intrinsics"
     case imuExtrinsics    = "IMU Extrinsics"
+    case homographies     = "Homographies"
 }
 
 // MARK: - Calibration results (Swift-side mirror types)

@@ -238,6 +238,9 @@ struct ContentView: View {
         if coordinator.calibrationMode == .cameraIntrinsics {
             controlButton("Capture", icon: "camera.circle.fill", tint: .green,
                           disabled: coordinator.isCalibrating, compact: compact) { coordinator.captureIntrinsicsFrame() }
+        } else if coordinator.calibrationMode == .homographies {
+            controlButton("Set KF", icon: "viewfinder", tint: .yellow,
+                          disabled: false, compact: compact) { coordinator.setKeyframe() }
         } else if coordinator.isCollecting {
             controlButton("Stop", icon: "stop.circle.fill", tint: .red,
                           disabled: false, compact: compact) { coordinator.stopCollection() }

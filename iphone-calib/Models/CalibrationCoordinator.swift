@@ -19,13 +19,18 @@ final class CalibrationCoordinator: ObservableObject {
             totalFrameCount  = 0
             detectionOverlay = nil
             arManager.previewView.updateDetectedPoints([])
-            statusMessage    = calibrationMode == .cameraIntrinsics
-                ? "Ready — tap Capture to add images"
-                : "Ready — press Start to collect data"
-            if calibrationMode == .imuExtrinsics {
-                startIMUDisplay()
-            } else {
+            arManager.previewView.clearHomographyMatches()
+            switch calibrationMode {
+            case .cameraIntrinsics:
+                statusMessage = "Ready — tap Capture to add images"
                 stopIMUDisplay()
+            case .imuExtrinsics:
+                statusMessage = "Ready — press Start to collect data"
+                startIMUDisplay()
+            case .homographies:
+                statusMessage = "Ready — tap Set Keyframe to begin tracking"
+                stopIMUDisplay()
+                homographyTracker.reset()
             }
         }
     }
@@ -54,9 +59,11 @@ final class CalibrationCoordinator: ObservableObject {
 
     var hasResults: Bool  { cameraResult != nil || imuResult != nil }
     var requiredCount: Int {
-        calibrationMode == .cameraIntrinsics
-            ? Int(cameraCalibrator.minFramesRequired)
-            : Int(imuCalibrator.minPairsRequired)
+        switch calibrationMode {
+        case .cameraIntrinsics: return Int(cameraCalibrator.minFramesRequired)
+        case .imuExtrinsics:    return Int(imuCalibrator.minPairsRequired)
+        case .homographies:     return homographyTracker.keypointCount
+        }
     }
     var canCalibrate: Bool {
         switch calibrationMode {
@@ -64,6 +71,8 @@ final class CalibrationCoordinator: ObservableObject {
             return !isCalibrating && detectedCount >= requiredCount
         case .imuExtrinsics:
             return !isCollecting && !isCalibrating && detectedCount >= requiredCount
+        case .homographies:
+            return false
         }
     }
 
@@ -88,8 +97,9 @@ final class CalibrationCoordinator: ObservableObject {
 
     // MARK: - Calibrators
 
-    private let cameraCalibrator = CameraCalibrator()
-    private let imuCalibrator    = IMUExtrinsicsCalibrator()
+    private let cameraCalibrator   = CameraCalibrator()
+    private let imuCalibrator      = IMUExtrinsicsCalibrator()
+    private let homographyTracker  = HomographyTracker()
 
     // MARK: - Init
 
@@ -165,10 +175,55 @@ final class CalibrationCoordinator: ObservableObject {
                 detectedCount = Int(imuCalibrator.poseCount)
                 statusMessage = "Poses collected: \(detectedCount) / \(requiredCount)"
             }
+
+        case .homographies:
+            // Cache frame so Set Keyframe can use it.
+            lastFrame = frame
+            totalFrameCount += 1
+            guard homographyTracker.hasKeyframe else { return }
+
+            if let result = homographyTracker.trackFrame(frame.cameraImage) {
+                let kfPts   = result.keyframePoints.map { $0.cgPointValue }
+                let currPts = result.currentPoints.map  { $0.cgPointValue }
+                let mask    = result.inlierMask.map { $0.boolValue }
+                arManager.previewView.updateHomographyMatches(
+                    keyframePoints: kfPts,
+                    currentPoints: currPts,
+                    inlierMask: mask
+                )
+                detectedCount = Int(result.inlierCount)
+                // Throttle status text updates to ~10 fps.
+                let now = CACurrentMediaTime()
+                if now - lastDetectionTime >= Self.detectionInterval {
+                    lastDetectionTime = now
+                    statusMessage = "Tracking: \(result.inlierCount) inliers / \(kfPts.count) matched"
+                }
+            } else {
+                arManager.previewView.clearHomographyMatches()
+                detectedCount = 0
+                statusMessage = "Tracking lost — tap Set Keyframe to restart"
+            }
         }
     }
 
     // MARK: - Control
+
+    /// Set the current frame as the homography tracking keyframe.
+    func setKeyframe() {
+        guard let frame = lastFrame else {
+            statusMessage = "No frame available — point the camera at the scene"
+            return
+        }
+        homographyTracker.setKeyframe(frame.cameraImage)
+        arManager.previewView.clearHomographyMatches()
+        detectedCount = 0
+        let kpCount = homographyTracker.keypointCount
+        if kpCount > 0 {
+            statusMessage = "Keyframe set — \(kpCount) keypoints detected"
+        } else {
+            statusMessage = "No keypoints detected — try a more textured scene"
+        }
+    }
 
     func startCollection() {
         isCollecting = true
@@ -240,14 +295,18 @@ final class CalibrationCoordinator: ObservableObject {
         imuResult       = nil
         detectionOverlay = nil
         arManager.previewView.updateDetectedPoints([])
+        arManager.previewView.clearHomographyMatches()
         lastFrame        = nil
-        statusMessage    = calibrationMode == .cameraIntrinsics
-            ? "Ready — tap Capture to add images"
-            : "Ready — press Start to collect data"
+        switch calibrationMode {
+        case .cameraIntrinsics: statusMessage = "Ready — tap Capture to add images"
+        case .imuExtrinsics:    statusMessage = "Ready — press Start to collect data"
+        case .homographies:     statusMessage = "Ready — tap Set Keyframe to begin tracking"
+        }
 
         stopIMUDisplay()
         cameraCalibrator.reset()
         imuCalibrator.reset()
+        homographyTracker.reset()
         imuManager.reset()
         sensorSync.reset()
         arManager.reset()
@@ -297,6 +356,9 @@ final class CalibrationCoordinator: ObservableObject {
                     }
                     self.isCalibrating = false
                 }
+            case .homographies:
+                // Homographies mode has no calibration step; guard is in canCalibrate.
+                await MainActor.run { [weak self] in self?.isCalibrating = false }
             }
         }
     }
