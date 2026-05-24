@@ -49,6 +49,8 @@ final class CalibrationCoordinator: ObservableObject {
 
     /// Latest IMU sample, throttled to ~20 Hz for display during collection.
     @Published var latestIMUSample: IMUSample?
+    /// Rolling 10-second history of IMU samples (same ~20 Hz cadence) for the history plot.
+    @Published var imuHistory: [IMUSample] = []
 
     var hasResults: Bool  { cameraResult != nil || imuResult != nil }
     var requiredCount: Int {
@@ -189,7 +191,14 @@ final class CalibrationCoordinator: ObservableObject {
             guard now - self.lastIMUDisplayTime >= Self.imuDisplayInterval else { return }
             self.lastIMUDisplayTime = now
             Task { @MainActor [weak self] in
-                self?.latestIMUSample = sample
+                guard let self else { return }
+                self.latestIMUSample = sample
+                // Maintain a rolling 10-second history at the same ~20 Hz cadence.
+                self.imuHistory.append(sample)
+                let cutoff = sample.timestamp - 5.0
+                if let dropCount = self.imuHistory.firstIndex(where: { $0.timestamp >= cutoff }), dropCount > 0 {
+                    self.imuHistory.removeFirst(dropCount)
+                }
             }
         }
         imuManager.start()
@@ -198,6 +207,7 @@ final class CalibrationCoordinator: ObservableObject {
     private func stopIMUDisplay() {
         imuManager.onNewSample = nil
         latestIMUSample = nil
+        imuHistory = []
         imuManager.stop()
     }
 

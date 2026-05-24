@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var coordinator = CalibrationCoordinator()
     @State private var showResults = true
+    @State private var showCameraControls = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -35,8 +36,8 @@ struct ContentView: View {
                     Spacer()
                     HStack {
                         Spacer()
-                        IMUReadingsView(sample: sample)
-                            .frame(maxWidth: 230)
+                        IMUReadingsView(sample: sample, history: coordinator.imuHistory)
+                            .frame(maxWidth: 280)
                             .padding(.trailing, 14)
                             .padding(.bottom, isLandscape ? 14 : 200)
                     }
@@ -69,6 +70,10 @@ struct ContentView: View {
             case .background: coordinator.arManager.stop()
             default:          break
             }
+        }
+        .sheet(isPresented: $showCameraControls) {
+            CameraControlPanel(arManager: coordinator.arManager)
+                .presentationDetents([.medium])
         }
     }
 
@@ -198,13 +203,24 @@ struct ContentView: View {
 
     private var pickerAndStatus: some View {
         VStack(spacing: 8) {
-            Picker("Mode", selection: $coordinator.calibrationMode) {
-                ForEach(CalibrationMode.allCases, id: \.self) { mode in
-                    Text(mode.rawValue).tag(mode)
+            HStack(spacing: 8) {
+                Picker("Mode", selection: $coordinator.calibrationMode) {
+                    ForEach(CalibrationMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .disabled(coordinator.isCollecting || coordinator.isCalibrating)
+
+                Button {
+                    showCameraControls = true
+                } label: {
+                    Image(systemName: "camera.filters")
+                        .font(.system(size: 15, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .tint(coordinator.arManager.isAutoExposure ? .secondary : .yellow)
             }
-            .pickerStyle(.segmented)
-            .disabled(coordinator.isCollecting || coordinator.isCalibrating)
 
             StatusOverlayView(coordinator: coordinator)
         }

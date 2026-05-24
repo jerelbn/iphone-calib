@@ -2,11 +2,69 @@ import AVFoundation
 import CoreVideo
 import UIKit
 
+// MARK: - CameraLens
+
+enum CameraLens: String, CaseIterable, Identifiable {
+    case ultraWide = "Ultrawide"
+    case wide      = "Wide"
+    case telephoto = "Telephoto"
+
+    var id: String { rawValue }
+
+    var deviceType: AVCaptureDevice.DeviceType {
+        switch self {
+        case .ultraWide:  return .builtInUltraWideCamera
+        case .wide:       return .builtInWideAngleCamera
+        case .telephoto:  return .builtInTelephotoCamera
+        }
+    }
+}
+
 /// Drives an AVFoundation capture session targeting the ultrawide camera
 /// (falling back to wide-angle) and exposes raw CVPixelBuffer frames.
 final class ARSessionManager: NSObject, ObservableObject {
 
     @Published private(set) var isRunning = false
+
+    // MARK: - Camera selection
+
+    @Published private(set) var availableLenses: [CameraLens] = []
+    @Published private(set) var activeLens: CameraLens = .ultraWide
+
+    // MARK: - Exposure control
+
+    /// When false, `exposureDurationNorm` and `isoNorm` drive a custom exposure.
+    @Published var isAutoExposure: Bool = true {
+        didSet {
+            if isAutoExposure {
+                applyAutoExposure()
+            } else {
+                captureCurrentExposureToNorms()   // seed sliders from actual values
+                scheduleManualExposure()
+            }
+        }
+    }
+    /// Normalised [0, 1] shutter duration on a log scale.
+    @Published var exposureDurationNorm: Double = 0.5 {
+        didSet { guard !isAutoExposure, !_bypassExposureDidSet else { return }; scheduleManualExposure() }
+    }
+    /// Normalised [0, 1] ISO on a linear scale.
+    @Published var isoNorm: Double = 0.3 {
+        didSet { guard !isAutoExposure, !_bypassExposureDidSet else { return }; scheduleManualExposure() }
+    }
+
+    /// Minimum shutter duration supported by the active format (seconds).
+    var minExposureDuration: Double {
+        captureDevice?.activeFormat.minExposureDuration.seconds ?? (1.0 / 8000)
+    }
+    /// Maximum shutter duration supported by the active format (seconds).
+    var maxExposureDuration: Double {
+        captureDevice?.activeFormat.maxExposureDuration.seconds ?? (1.0 / 3)
+    }
+    var minISO: Double { Double(captureDevice?.activeFormat.minISO ?? 22) }
+    var maxISO: Double { Double(captureDevice?.activeFormat.maxISO ?? 3552) }
+
+    private var captureDevice: AVCaptureDevice?
 
     private let captureSession = AVCaptureSession()
     private let videoOutput    = AVCaptureVideoDataOutput()
@@ -40,6 +98,16 @@ final class ARSessionManager: NSObject, ObservableObject {
         captureSession.beginConfiguration()
         captureSession.sessionPreset = .inputPriority
 
+        // Discover all available rear cameras and populate the lens picker.
+        let allDiscovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera, .builtInTelephotoCamera],
+            mediaType: .video,
+            position: .back
+        )
+        availableLenses = CameraLens.allCases.filter { lens in
+            allDiscovery.devices.contains { $0.deviceType == lens.deviceType }
+        }
+
         // Prefer ultrawide; fall back to wide-angle.
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera],
@@ -51,6 +119,8 @@ final class ARSessionManager: NSObject, ObservableObject {
             print("[ARSessionManager] No suitable rear camera found")
             return
         }
+        captureDevice = device
+        activeLens = CameraLens.allCases.first { $0.deviceType == device.deviceType } ?? .wide
         print("[ARSessionManager] Selected camera: \(device.localizedName) (\(device.deviceType.rawValue))")
 
         guard let input = try? AVCaptureDeviceInput(device: device),
@@ -60,44 +130,8 @@ final class ARSessionManager: NSObject, ObservableObject {
         }
         captureSession.addInput(input)
 
-        // Choose a format around 1920 px wide — more than enough for calibration,
-        // much cheaper than the sensor's native maximum.
-        // This MUST happen after addInput; adding an input resets activeFormat.
-        let targetWidth: Int32 = 1920
-        let targetFps: Double  = 10
-        let videoFormats = device.formats.filter {
-            CMFormatDescriptionGetMediaType($0.formatDescription) == kCMMediaType_Video
-        }
-        // Keep only formats that support the target frame rate.
-        let fpsFiltered = videoFormats.filter { fmt in
-            fmt.videoSupportedFrameRateRanges.contains {
-                $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
-            }
-        }
-        let pool = fpsFiltered.isEmpty ? videoFormats : fpsFiltered
-        // Prefer the highest width ≤ targetWidth; fall back to the narrowest available.
-        let candidates = pool.filter {
-            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= targetWidth
-        }
-        let finalPool = candidates.isEmpty ? pool : candidates
-        if let chosenFormat = finalPool.max(by: {
-            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
-            CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
-        }) {
-            do {
-                try device.lockForConfiguration()
-                device.activeFormat = chosenFormat
-                // Lock frame rate — this controls both the data output and the preview layer.
-                let frameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFps))
-                device.activeVideoMinFrameDuration = frameDuration
-                device.activeVideoMaxFrameDuration = frameDuration
-                device.unlockForConfiguration()
-                let dim = CMVideoFormatDescriptionGetDimensions(chosenFormat.formatDescription)
-                print("[ARSessionManager] Format: \(dim.width)×\(dim.height) @ \(Int(targetFps)) fps")
-            } catch {
-                print("[ARSessionManager] Format lock failed: \(error)")
-            }
-        }
+        // Choose a format around 1920 px wide — must happen after addInput.
+        applyBestFormat(to: device)
 
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -196,6 +230,157 @@ final class ARSessionManager: NSObject, ObservableObject {
     func reset() {
         stop()
     }
+
+    // MARK: - Camera switching
+
+    func switchLens(to lens: CameraLens) {
+        guard availableLenses.contains(lens), lens != activeLens else { return }
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [lens.deviceType], mediaType: .video, position: .back
+        )
+        guard let newDevice = discovery.devices.first else { return }
+
+        outputQueue.async { [weak self] in
+            guard let self else { return }
+            self.captureSession.beginConfiguration()
+            self.captureSession.inputs
+                .compactMap { $0 as? AVCaptureDeviceInput }
+                .forEach { self.captureSession.removeInput($0) }
+            guard let newInput = try? AVCaptureDeviceInput(device: newDevice),
+                  self.captureSession.canAddInput(newInput) else {
+                self.captureSession.commitConfiguration()
+                return
+            }
+            self.captureSession.addInput(newInput)
+            self.applyBestFormat(to: newDevice)
+            if let conn = self.videoOutput.connection(with: .video),
+               conn.isCameraIntrinsicMatrixDeliverySupported {
+                conn.isCameraIntrinsicMatrixDeliveryEnabled = true
+            }
+            self.captureSession.commitConfiguration()
+            self.captureDevice = newDevice
+            DispatchQueue.main.async {
+                self.activeLens = lens
+                print("[ARSessionManager] Switched to \(lens.rawValue) (\(newDevice.localizedName))")
+                if !self.isAutoExposure { self.scheduleManualExposure() }
+            }
+        }
+    }
+
+    // MARK: - Format helper
+
+    /// Selects the best ≤1920 px format at 10 fps and locks frame duration.
+    /// Must be called from within a beginConfiguration/commitConfiguration pair
+    /// (or directly from configurePipeline where no explicit begin/commit is needed
+    /// for format changes — AVFoundation handles it).
+    private func applyBestFormat(to device: AVCaptureDevice) {
+        let targetWidth: Int32 = 1920
+        let targetFps: Double  = 10
+        let videoFormats = device.formats.filter {
+            CMFormatDescriptionGetMediaType($0.formatDescription) == kCMMediaType_Video
+        }
+        let fpsFiltered = videoFormats.filter { fmt in
+            fmt.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
+            }
+        }
+        let pool = fpsFiltered.isEmpty ? videoFormats : fpsFiltered
+        let candidates = pool.filter {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= targetWidth
+        }
+        let finalPool = candidates.isEmpty ? pool : candidates
+        guard let chosenFormat = finalPool.max(by: {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
+            CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
+        }) else { return }
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = chosenFormat
+            let frameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFps))
+            device.activeVideoMinFrameDuration = frameDuration
+            device.activeVideoMaxFrameDuration = frameDuration
+            device.unlockForConfiguration()
+            let dim = CMVideoFormatDescriptionGetDimensions(chosenFormat.formatDescription)
+            print("[ARSessionManager] Format: \(dim.width)×\(dim.height) @ \(Int(targetFps)) fps")
+        } catch {
+            print("[ARSessionManager] Format lock failed: \(error)")
+        }
+    }
+
+    // MARK: - Exposure helpers
+
+    /// Cancels any pending hardware update and reschedules one after a short
+    /// debounce delay. Values are captured at schedule time so the work item
+    /// never touches @Published properties from the background queue.
+    private func scheduleManualExposure() {
+        exposureWorkItem?.cancel()
+        // Capture slider positions from the main thread at schedule time.
+        let durNorm = exposureDurationNorm
+        let isoNorm = self.isoNorm
+        guard let device = captureDevice,
+              device.isExposureModeSupported(.custom) else { return }
+        let item = DispatchWorkItem {
+            // Read bounds from activeFormat at execution time — they may have
+            // changed since scheduling (e.g. after a lens switch).
+            let fmt    = device.activeFormat
+            let minDur = fmt.minExposureDuration.seconds
+            let maxDur = fmt.maxExposureDuration.seconds
+            let minISO = fmt.minISO
+            let maxISO = fmt.maxISO
+
+            let logMin  = log(max(minDur, 1e-9))
+            let logMax  = log(max(maxDur, 1e-9))
+            let durSec  = exp(logMin + durNorm * (logMax - logMin))
+            // Clamp strictly to the format range to prevent floating-point
+            // overshoot from triggering an NSRangeException.
+            let clampedDur = max(minDur, min(maxDur, durSec))
+            let duration = CMTimeMakeWithSeconds(clampedDur, preferredTimescale: 1_000_000)
+            let iso = max(minISO, min(maxISO, minISO + Float(isoNorm) * (maxISO - minISO)))
+            do {
+                try device.lockForConfiguration()
+                device.setExposureModeCustom(duration: duration, iso: iso, completionHandler: nil)
+                device.unlockForConfiguration()
+            } catch {
+                print("[ARSessionManager] Manual exposure lock failed: \(error)")
+            }
+        }
+        exposureWorkItem = item
+        outputQueue.asyncAfter(deadline: .now() + 0.03, execute: item)
+    }
+
+    private func applyAutoExposure() {
+        guard let device = captureDevice,
+              device.isExposureModeSupported(.continuousAutoExposure) else { return }
+        outputQueue.async {
+            do {
+                try device.lockForConfiguration()
+                device.exposureMode = .continuousAutoExposure
+                device.unlockForConfiguration()
+            } catch {
+                print("[ARSessionManager] Auto-exposure lock failed: \(error)")
+            }
+        }
+    }
+
+    /// Reads the current device exposure values and seeds the norm properties
+    /// without triggering a re-apply (avoids the didSet loop).
+    private func captureCurrentExposureToNorms() {
+        guard let device = captureDevice else { return }
+        let logMin = log(max(minExposureDuration, 1e-9))
+        let logMax = log(max(maxExposureDuration, 1e-9))
+        let logCur = log(max(device.exposureDuration.seconds, 1e-9))
+        let newDurNorm = max(0, min(1, (logCur - logMin) / (logMax - logMin)))
+        let newIsoNorm = max(0, min(1, (Double(device.iso) - minISO) / (maxISO - minISO)))
+        // Bypass didSet by using withoutActuallyEscaping workaround — set directly
+        // by temporarily disabling the guard via a flag.
+        _bypassExposureDidSet = true
+        exposureDurationNorm = newDurNorm
+        isoNorm = newIsoNorm
+        _bypassExposureDidSet = false
+    }
+
+    private var _bypassExposureDidSet = false
+    private var exposureWorkItem: DispatchWorkItem?
 }
 
 private extension AVCaptureVideoOrientation {
