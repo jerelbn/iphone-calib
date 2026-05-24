@@ -2,6 +2,52 @@ import AVFoundation
 import CoreVideo
 import UIKit
 
+// MARK: - CameraFPS
+
+enum CameraFPS: String, CaseIterable, Identifiable {
+    case max   = "Max"
+    case fps60 = "60"
+    case fps30 = "30"
+    case fps20 = "20"
+    case fps10 = "10"
+
+    var id: String { rawValue }
+
+    /// Returns the target frame rate, or nil for Max (use highest supported by format).
+    var value: Double? {
+        switch self {
+        case .max:   return nil
+        case .fps60: return 60
+        case .fps30: return 30
+        case .fps20: return 20
+        case .fps10: return 10
+        }
+    }
+}
+
+// MARK: - CameraResolution
+
+enum CameraResolution: String, CaseIterable, Identifiable {
+    case full  = "Full"
+    case r1080 = "1080p"
+    case r720  = "720p"
+    case r480  = "480p"
+    case r240  = "240p"
+
+    var id: String { rawValue }
+
+    /// Maximum pixel width for this resolution, or nil for Full (device max).
+    var maxWidth: Int32? {
+        switch self {
+        case .full:  return nil
+        case .r1080: return 1920
+        case .r720:  return 1280
+        case .r480:  return 640
+        case .r240:  return 320
+        }
+    }
+}
+
 // MARK: - CameraLens
 
 enum CameraLens: String, CaseIterable, Identifiable {
@@ -30,6 +76,15 @@ final class ARSessionManager: NSObject, ObservableObject {
 
     @Published private(set) var availableLenses: [CameraLens] = []
     @Published private(set) var activeLens: CameraLens = .ultraWide
+
+    // MARK: - Format control
+
+    @Published var selectedFPS: CameraFPS = .max {
+        didSet { reapplyFormat() }
+    }
+    @Published var selectedResolution: CameraResolution = .full {
+        didSet { reapplyFormat() }
+    }
 
     // MARK: - Exposure control
 
@@ -130,8 +185,8 @@ final class ARSessionManager: NSObject, ObservableObject {
         }
         captureSession.addInput(input)
 
-        // Choose a format around 1920 px wide — must happen after addInput.
-        applyBestFormat(to: device)
+        // Choose a format matching the selected fps/resolution — must happen after addInput.
+        applyBestFormat(to: device, fps: selectedFPS, resolution: selectedResolution)
 
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -239,6 +294,8 @@ final class ARSessionManager: NSObject, ObservableObject {
             deviceTypes: [lens.deviceType], mediaType: .video, position: .back
         )
         guard let newDevice = discovery.devices.first else { return }
+        let fps = selectedFPS
+        let res = selectedResolution
 
         outputQueue.async { [weak self] in
             guard let self else { return }
@@ -252,7 +309,7 @@ final class ARSessionManager: NSObject, ObservableObject {
                 return
             }
             self.captureSession.addInput(newInput)
-            self.applyBestFormat(to: newDevice)
+            self.applyBestFormat(to: newDevice, fps: fps, resolution: res)
             if let conn = self.videoOutput.connection(with: .video),
                conn.isCameraIntrinsicMatrixDeliverySupported {
                 conn.isCameraIntrinsicMatrixDeliveryEnabled = true
@@ -269,39 +326,77 @@ final class ARSessionManager: NSObject, ObservableObject {
 
     // MARK: - Format helper
 
-    /// Selects the best ≤1920 px format at 10 fps and locks frame duration.
-    /// Must be called from within a beginConfiguration/commitConfiguration pair
-    /// (or directly from configurePipeline where no explicit begin/commit is needed
-    /// for format changes — AVFoundation handles it).
-    private func applyBestFormat(to device: AVCaptureDevice) {
-        let targetWidth: Int32 = 1920
-        let targetFps: Double  = 10
+    /// Called when selectedFPS or selectedResolution changes; re-applies the
+    /// format on the capture queue. Must be called from the main thread.
+    private func reapplyFormat() {
+        guard let device = captureDevice else { return }
+        let fps = selectedFPS
+        let res = selectedResolution
+        outputQueue.async { [weak self] in
+            guard let self else { return }
+            self.captureSession.beginConfiguration()
+            self.applyBestFormat(to: device, fps: fps, resolution: res)
+            self.captureSession.commitConfiguration()
+        }
+    }
+
+    /// Selects the best format matching the given fps and resolution constraints
+    /// and locks the frame duration.
+    /// Must be called from within a beginConfiguration/commitConfiguration pair.
+    private func applyBestFormat(to device: AVCaptureDevice,
+                                 fps: CameraFPS = .max,
+                                 resolution: CameraResolution = .full) {
         let videoFormats = device.formats.filter {
             CMFormatDescriptionGetMediaType($0.formatDescription) == kCMMediaType_Video
         }
-        let fpsFiltered = videoFormats.filter { fmt in
-            fmt.videoSupportedFrameRateRanges.contains {
-                $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
+
+        // Filter by resolution upper bound (nil = Full, no constraint).
+        let resPool: [AVCaptureDevice.Format]
+        if let maxWidth = resolution.maxWidth {
+            let under = videoFormats.filter {
+                CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= maxWidth
             }
+            resPool = under.isEmpty ? videoFormats : under
+        } else {
+            resPool = videoFormats
         }
-        let pool = fpsFiltered.isEmpty ? videoFormats : fpsFiltered
-        let candidates = pool.filter {
-            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= targetWidth
+
+        // Filter by fps support (nil = Max, no constraint).
+        let finalPool: [AVCaptureDevice.Format]
+        if let targetFps = fps.value {
+            let fpsFiltered = resPool.filter { fmt in
+                fmt.videoSupportedFrameRateRanges.contains {
+                    $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
+                }
+            }
+            finalPool = fpsFiltered.isEmpty ? resPool : fpsFiltered
+        } else {
+            finalPool = resPool
         }
-        let finalPool = candidates.isEmpty ? pool : candidates
+
         guard let chosenFormat = finalPool.max(by: {
             CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
             CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
         }) else { return }
+
+        // Determine actual frame duration to lock.
+        let actualFps: Double
+        if let targetFps = fps.value {
+            actualFps = targetFps
+        } else {
+            actualFps = chosenFormat.videoSupportedFrameRateRanges
+                .map { $0.maxFrameRate }.max() ?? 30
+        }
+
         do {
             try device.lockForConfiguration()
             device.activeFormat = chosenFormat
-            let frameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFps))
+            let frameDuration = CMTime(value: 1, timescale: CMTimeScale(actualFps))
             device.activeVideoMinFrameDuration = frameDuration
             device.activeVideoMaxFrameDuration = frameDuration
             device.unlockForConfiguration()
             let dim = CMVideoFormatDescriptionGetDimensions(chosenFormat.formatDescription)
-            print("[ARSessionManager] Format: \(dim.width)×\(dim.height) @ \(Int(targetFps)) fps")
+            print("[ARSessionManager] Format: \(dim.width)×\(dim.height) @ \(Int(actualFps)) fps")
         } catch {
             print("[ARSessionManager] Format lock failed: \(error)")
         }

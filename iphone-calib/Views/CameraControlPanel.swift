@@ -17,7 +17,18 @@ struct CameraControlPanel: View {
                             Text(lens.rawValue).tag(lens)
                         }
                     }
-                    .pickerStyle(.segmented)
+
+                    Picker("FPS", selection: $arManager.selectedFPS) {
+                        ForEach(CameraFPS.allCases) { fps in
+                            Text(fps.rawValue).tag(fps)
+                        }
+                    }
+
+                    Picker("Resolution", selection: $arManager.selectedResolution) {
+                        ForEach(CameraResolution.allCases) { res in
+                            Text(res.rawValue).tag(res)
+                        }
+                    }
                 }
 
                 Section("Exposure") {
