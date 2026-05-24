@@ -4,32 +4,33 @@ import CoreMedia
 struct CameraControlPanel: View {
     @ObservedObject var arManager: ARSessionManager
     @ObservedObject var coordinator: CalibrationCoordinator
-    @Environment(\..dismiss) private var dismiss
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Camera") {
-                    Picker("Lens", selection: Binding(
-                        get: { arManager.activeLens },
-                        set: { arManager.switchLens(to: $0) }
-                    )) {
-                        ForEach(arManager.availableLenses) { lens in
-                            Text(lens.rawValue).tag(lens)
-                        }
-                    }
+                Section("Lens") {
+                    segmentRow(
+                        options: arManager.availableLenses,
+                        selected: arManager.activeLens,
+                        label: \.rawValue
+                    ) { arManager.switchLens(to: $0) }
+                }
 
-                    Picker("FPS", selection: $arManager.selectedFPS) {
-                        ForEach(CameraFPS.allCases) { fps in
-                            Text(fps.rawValue).tag(fps)
-                        }
-                    }
+                Section("Frame Rate") {
+                    segmentRow(
+                        options: CameraFPS.allCases,
+                        selected: arManager.selectedFPS,
+                        label: \.rawValue
+                    ) { arManager.selectedFPS = $0 }
+                }
 
-                    Picker("Resolution", selection: $arManager.selectedResolution) {
-                        ForEach(CameraResolution.allCases) { res in
-                            Text(res.rawValue).tag(res)
-                        }
-                    }
+                Section("Resolution") {
+                    segmentRow(
+                        options: CameraResolution.allCases,
+                        selected: arManager.selectedResolution,
+                        label: \.rawValue
+                    ) { arManager.selectedResolution = $0 }
                 }
 
                 Section("Exposure") {
@@ -89,6 +90,42 @@ struct CameraControlPanel: View {
                 }
             }
         }
+    }
+
+    // MARK: - Segment toggle row
+
+    /// Renders an HStack of tappable buttons that mimic a segmented control.
+    /// Using Buttons (not Picker) avoids the SwiftUI Form/List tap-interception
+    /// bug that prevents segmented Pickers from registering touches.
+    @ViewBuilder
+    private func segmentRow<T: Identifiable & Equatable>(
+        options: [T],
+        selected: T,
+        label: KeyPath<T, String>,
+        onSelect: @escaping (T) -> Void
+    ) -> some View {
+        HStack(spacing: 3) {
+            ForEach(options) { option in
+                let isSelected = option == selected
+                Button {
+                    onSelect(option)
+                } label: {
+                    Text(option[keyPath: label])
+                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(
+                            isSelected
+                                ? Color.accentColor.opacity(0.18)
+                                : Color(uiColor: .tertiarySystemFill)
+                        )
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     // MARK: - Helpers

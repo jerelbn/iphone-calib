@@ -5,7 +5,6 @@ import UIKit
 // MARK: - CameraFPS
 
 enum CameraFPS: String, CaseIterable, Identifiable {
-    case max   = "Max"
     case fps60 = "60"
     case fps30 = "30"
     case fps20 = "20"
@@ -13,10 +12,8 @@ enum CameraFPS: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// Returns the target frame rate, or nil for Max (use highest supported by format).
     var value: Double? {
         switch self {
-        case .max:   return nil
         case .fps60: return 60
         case .fps30: return 30
         case .fps20: return 20
@@ -28,22 +25,17 @@ enum CameraFPS: String, CaseIterable, Identifiable {
 // MARK: - CameraResolution
 
 enum CameraResolution: String, CaseIterable, Identifiable {
-    case full  = "Full"
+    case r2160 = "2160p"
     case r1080 = "1080p"
-    case r720  = "720p"
-    case r480  = "480p"
-    case r240  = "240p"
+    case r540  = "540p"
 
     var id: String { rawValue }
 
-    /// Maximum pixel width for this resolution, or nil for Full (device max).
     var maxWidth: Int32? {
         switch self {
-        case .full:  return nil
+        case .r2160: return 3840
         case .r1080: return 1920
-        case .r720:  return 1280
-        case .r480:  return 640
-        case .r240:  return 320
+        case .r540:  return 960
         }
     }
 }
@@ -79,10 +71,10 @@ final class ARSessionManager: NSObject, ObservableObject {
 
     // MARK: - Format control
 
-    @Published var selectedFPS: CameraFPS = .max {
+    @Published var selectedFPS: CameraFPS = .fps60 {
         didSet { reapplyFormat() }
     }
-    @Published var selectedResolution: CameraResolution = .full {
+    @Published var selectedResolution: CameraResolution = .r2160 {
         didSet { reapplyFormat() }
     }
 
@@ -120,10 +112,17 @@ final class ARSessionManager: NSObject, ObservableObject {
     var maxISO: Double { Double(captureDevice?.activeFormat.maxISO ?? 3552) }
 
     private var captureDevice: AVCaptureDevice?
+    /// Pre-populated at init; avoids a DiscoverySession allocation on every lens switch.
+    private var deviceCache: [CameraLens: AVCaptureDevice] = [:]
 
     private let captureSession = AVCaptureSession()
     private let videoOutput    = AVCaptureVideoDataOutput()
-    private let outputQueue    = DispatchQueue(label: "com.calibration.camera",
+    /// Dedicated queue for AVCaptureSession configuration (begin/commitConfiguration,
+    /// format selection, device lock). Kept separate from outputQueue so frame
+    /// delivery callbacks never delay camera switching or format changes.
+    private let configQueue    = DispatchQueue(label: "com.calibration.camera.config",
+                                               qos: .userInitiated)
+    private let outputQueue    = DispatchQueue(label: "com.calibration.camera.output",
                                                qos: .userInitiated)
     private var orientationObserver: NSObjectProtocol?
 
@@ -159,17 +158,16 @@ final class ARSessionManager: NSObject, ObservableObject {
             mediaType: .video,
             position: .back
         )
-        availableLenses = CameraLens.allCases.filter { lens in
-            allDiscovery.devices.contains { $0.deviceType == lens.deviceType }
+        // Cache every discovered device keyed by its CameraLens enum value.
+        for device in allDiscovery.devices {
+            if let lens = CameraLens.allCases.first(where: { $0.deviceType == device.deviceType }) {
+                deviceCache[lens] = device
+            }
         }
+        availableLenses = CameraLens.allCases.filter { deviceCache[$0] != nil }
 
         // Prefer ultrawide; fall back to wide-angle.
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera],
-            mediaType: .video,
-            position: .back
-        )
-        guard let device = discovery.devices.first else {
+        guard let device = deviceCache[.ultraWide] ?? deviceCache[.wide] else {
             captureSession.commitConfiguration()
             print("[ARSessionManager] No suitable rear camera found")
             return
@@ -243,7 +241,7 @@ final class ARSessionManager: NSObject, ObservableObject {
             return
         }
 
-        outputQueue.async { [weak self] in
+        configQueue.async { [weak self] in
             guard let self,
                   let conn = self.videoOutput.connection(with: .video),
                   conn.isVideoOrientationSupported else {
@@ -264,7 +262,7 @@ final class ARSessionManager: NSObject, ObservableObject {
     // MARK: - Lifecycle
 
     func start() {
-        outputQueue.async { [weak self] in
+        configQueue.async { [weak self] in
             guard let self, !self.captureSession.isRunning else { return }
             self.captureSession.startRunning()
             DispatchQueue.main.async {
@@ -275,7 +273,7 @@ final class ARSessionManager: NSObject, ObservableObject {
     }
 
     func stop() {
-        outputQueue.async { [weak self] in
+        configQueue.async { [weak self] in
             guard let self, self.captureSession.isRunning else { return }
             self.captureSession.stopRunning()
             DispatchQueue.main.async { self.isRunning = false }
@@ -290,14 +288,13 @@ final class ARSessionManager: NSObject, ObservableObject {
 
     func switchLens(to lens: CameraLens) {
         guard availableLenses.contains(lens), lens != activeLens else { return }
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [lens.deviceType], mediaType: .video, position: .back
-        )
-        guard let newDevice = discovery.devices.first else { return }
+        guard let newDevice = deviceCache[lens] else { return }
+        // Update the UI immediately so the selection feels instant.
+        activeLens = lens
         let fps = selectedFPS
         let res = selectedResolution
 
-        outputQueue.async { [weak self] in
+        configQueue.async { [weak self] in
             guard let self else { return }
             self.captureSession.beginConfiguration()
             self.captureSession.inputs
@@ -317,9 +314,9 @@ final class ARSessionManager: NSObject, ObservableObject {
             self.captureSession.commitConfiguration()
             self.captureDevice = newDevice
             DispatchQueue.main.async {
-                self.activeLens = lens
                 print("[ARSessionManager] Switched to \(lens.rawValue) (\(newDevice.localizedName))")
                 if !self.isAutoExposure { self.scheduleManualExposure() }
+                self.refreshVideoOrientation()
             }
         }
     }
@@ -332,7 +329,7 @@ final class ARSessionManager: NSObject, ObservableObject {
         guard let device = captureDevice else { return }
         let fps = selectedFPS
         let res = selectedResolution
-        outputQueue.async { [weak self] in
+        configQueue.async { [weak self] in
             guard let self else { return }
             self.captureSession.beginConfiguration()
             self.applyBestFormat(to: device, fps: fps, resolution: res)
@@ -344,34 +341,62 @@ final class ARSessionManager: NSObject, ObservableObject {
     /// and locks the frame duration.
     /// Must be called from within a beginConfiguration/commitConfiguration pair.
     private func applyBestFormat(to device: AVCaptureDevice,
-                                 fps: CameraFPS = .max,
-                                 resolution: CameraResolution = .full) {
+                                 fps: CameraFPS = .fps60,
+                                 resolution: CameraResolution = .r2160) {
         let videoFormats = device.formats.filter {
             CMFormatDescriptionGetMediaType($0.formatDescription) == kCMMediaType_Video
         }
 
-        // Filter by resolution upper bound (nil = Full, no constraint).
+        // Determine the native FOV (widest format = uncropped sensor).
+        // We only prefer formats whose FOV is within this tolerance to avoid
+        // selecting a digitally-cropped format that changes the apparent zoom level.
+        let nativeFOV = videoFormats.map { $0.videoFieldOfView }.max() ?? 0
+        let fovTolerance: Float = 2.0
+
+        // Determine the dominant aspect ratio (widest native format sets the reference).
+        // This filters out 4:3 formats so switching to a lower resolution never changes
+        // the perceived FOV by switching aspect ratio (e.g. 480×360 instead of 480×270).
+        let referenceFormat = videoFormats.max {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
+            CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
+        }
+        let refDim = referenceFormat.map { CMVideoFormatDescriptionGetDimensions($0.formatDescription) }
+        let nativeAspect: Double = refDim.map { Double($0.width) / Double($0.height) } ?? (16.0 / 9.0)
+        let aspectTolerance = 0.05
+
+        // Filter by resolution upper bound; also require the native aspect ratio.
         let resPool: [AVCaptureDevice.Format]
         if let maxWidth = resolution.maxWidth {
-            let under = videoFormats.filter {
+            let under = videoFormats.filter { fmt in
+                let d = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                let aspect = Double(d.width) / Double(d.height)
+                return d.width <= maxWidth && abs(aspect - nativeAspect) <= aspectTolerance
+            }
+            // Fall back without aspect filter if nothing fits (shouldn't happen in practice).
+            let underFallback = videoFormats.filter {
                 CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= maxWidth
             }
-            resPool = under.isEmpty ? videoFormats : under
+            resPool = under.isEmpty ? (underFallback.isEmpty ? videoFormats : underFallback) : under
         } else {
             resPool = videoFormats
         }
 
+        // Prefer formats that preserve the native FOV (binned/scaled, not cropped).
+        // Fall back to the full pool if no matching FOV is available at this resolution.
+        let fovPool = resPool.filter { abs($0.videoFieldOfView - nativeFOV) <= fovTolerance }
+        let fovFilteredPool = fovPool.isEmpty ? resPool : fovPool
+
         // Filter by fps support (nil = Max, no constraint).
         let finalPool: [AVCaptureDevice.Format]
         if let targetFps = fps.value {
-            let fpsFiltered = resPool.filter { fmt in
+            let fpsFiltered = fovFilteredPool.filter { fmt in
                 fmt.videoSupportedFrameRateRanges.contains {
                     $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
                 }
             }
-            finalPool = fpsFiltered.isEmpty ? resPool : fpsFiltered
+            finalPool = fpsFiltered.isEmpty ? fovFilteredPool : fpsFiltered
         } else {
-            finalPool = resPool
+            finalPool = fovFilteredPool
         }
 
         guard let chosenFormat = finalPool.max(by: {
@@ -440,7 +465,7 @@ final class ARSessionManager: NSObject, ObservableObject {
             }
         }
         exposureWorkItem = item
-        outputQueue.asyncAfter(deadline: .now() + 0.03, execute: item)
+        configQueue.asyncAfter(deadline: .now() + 0.03, execute: item)
     }
 
     private func applyAutoExposure() {
