@@ -19,16 +19,6 @@ struct ContentView: View {
             CameraPreviewView(previewView: coordinator.arManager.previewView)
                 .ignoresSafeArea()
 
-            // ── ChArUco detection overlay (refreshed at ~10 fps) ──────────
-            if let overlay = coordinator.detectionOverlay {
-                Image(uiImage: overlay)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .opacity(1.0)
-            }
-
             // ── IMU live readings (shown when IMU display is enabled) ─────────────────
             if coordinator.showIMUDisplay,
                let sample = coordinator.latestIMUSample {

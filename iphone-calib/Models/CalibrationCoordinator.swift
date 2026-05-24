@@ -12,17 +12,6 @@ final class CalibrationCoordinator: ObservableObject {
 
     // MARK: - Published UI state
 
-    @Published var calibrationMode: CalibrationMode = .cameraIntrinsics {
-        didSet {
-            guard calibrationMode != oldValue else { return }
-            detectedCount    = 0
-            totalFrameCount  = 0
-            detectionOverlay = nil
-            arManager.previewView.updateDetectedPoints([])
-            statusMessage = "Ready — tap Capture to add images"
-        }
-    }
-
     @Published var showIMUDisplay: Bool = false {
         didSet {
             if showIMUDisplay {
@@ -32,12 +21,8 @@ final class CalibrationCoordinator: ObservableObject {
             }
         }
     }
-    @Published var isCollecting   = false
     @Published var isCalibrating  = false
     @Published var statusMessage  = "Ready — tap Capture to add images"
-
-    /// Live ChArUco-detection preview image (updated at ~10 fps while collecting).
-    @Published var detectionOverlay: UIImage?
 
     // Counters shown in StatusOverlayView
     @Published var totalFrameCount = 0
@@ -111,7 +96,6 @@ final class CalibrationCoordinator: ObservableObject {
             .detectedNormalizedPoints(fromFrame: frame.cameraImage)
             .map(\.cgPointValue)
         arManager.previewView.updateDetectedPoints(points)
-        detectionOverlay = nil
     }
 
     // MARK: - IMU display helpers
@@ -164,12 +148,10 @@ final class CalibrationCoordinator: ObservableObject {
     }
 
     func reset() {
-        isCollecting   = false
         isCalibrating  = false
         totalFrameCount = 0
         detectedCount   = 0
         cameraResult    = nil
-        detectionOverlay = nil
         arManager.previewView.updateDetectedPoints([])
         lastFrame        = nil
         statusMessage = "Ready — tap Capture to add images"

@@ -37,12 +37,6 @@ struct CameraIntrinsics {
     let imageHeight: Int
 }
 
-// MARK: - Calibration modes
-
-enum CalibrationMode: String, CaseIterable, Hashable {
-    case cameraIntrinsics = "Camera Intrinsics"
-}
-
 // MARK: - Calibration results (Swift-side mirror types)
 
 struct CameraCalibResultSwift: Codable {

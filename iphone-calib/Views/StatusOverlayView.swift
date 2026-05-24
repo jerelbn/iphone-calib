@@ -36,7 +36,6 @@ struct StatusOverlayView: View {
 
     private var statusColor: Color {
         if coordinator.isCalibrating { return .yellow }
-        if coordinator.isCollecting  { return .green  }
         return .gray
     }
 }
