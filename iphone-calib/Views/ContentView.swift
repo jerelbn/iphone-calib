@@ -29,8 +29,8 @@ struct ContentView: View {
                     .opacity(1.0)
             }
 
-            // ── IMU live readings (shown while collecting in IMU mode) ─────
-            if coordinator.calibrationMode == .imuExtrinsics,
+            // ── IMU live readings (shown when IMU display is enabled) ─────────────────
+            if coordinator.showIMUDisplay,
                let sample = coordinator.latestIMUSample {
                 VStack {
                     Spacer()
@@ -72,7 +72,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showCameraControls) {
-            CameraControlPanel(arManager: coordinator.arManager)
+            CameraControlPanel(arManager: coordinator.arManager, coordinator: coordinator)
                 .presentationDetents([.medium])
         }
     }
@@ -204,18 +204,10 @@ struct ContentView: View {
     private var pickerAndStatus: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Picker("Mode", selection: $coordinator.calibrationMode) {
-                    ForEach(CalibrationMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .disabled(coordinator.isCollecting || coordinator.isCalibrating)
-
                 Button {
                     showCameraControls = true
                 } label: {
-                    Image(systemName: "camera.filters")
+                    Label("Camera", systemImage: "camera.filters")
                         .font(.system(size: 15, weight: .medium))
                 }
                 .buttonStyle(.bordered)
@@ -235,19 +227,8 @@ struct ContentView: View {
 
     @ViewBuilder
     private func middleButton(compact: Bool) -> some View {
-        if coordinator.calibrationMode == .cameraIntrinsics {
-            controlButton("Capture", icon: "camera.circle.fill", tint: .green,
-                          disabled: coordinator.isCalibrating, compact: compact) { coordinator.captureIntrinsicsFrame() }
-        } else if coordinator.calibrationMode == .homographies {
-            controlButton("Set KF", icon: "viewfinder", tint: .yellow,
-                          disabled: false, compact: compact) { coordinator.setKeyframe() }
-        } else if coordinator.isCollecting {
-            controlButton("Stop", icon: "stop.circle.fill", tint: .red,
-                          disabled: false, compact: compact) { coordinator.stopCollection() }
-        } else {
-            controlButton("Start", icon: "record.circle", tint: .green,
-                          disabled: coordinator.isCalibrating, compact: compact) { coordinator.startCollection() }
-        }
+        controlButton("Capture", icon: "camera.circle.fill", tint: .green,
+                      disabled: coordinator.isCalibrating, compact: compact) { coordinator.captureIntrinsicsFrame() }
     }
 
     private func calibrateButton(compact: Bool) -> some View {

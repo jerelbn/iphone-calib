@@ -41,8 +41,6 @@ struct CameraIntrinsics {
 
 enum CalibrationMode: String, CaseIterable, Hashable {
     case cameraIntrinsics = "Camera Intrinsics"
-    case imuExtrinsics    = "IMU Extrinsics"
-    case homographies     = "Homographies"
 }
 
 // MARK: - Calibration results (Swift-side mirror types)
@@ -69,37 +67,4 @@ struct CameraCalibResultSwift: Codable {
     }
 }
 
-struct IMUExtrinsicsResultSwift {
-    /// 3×3 rotation R that maps a vector from camera frame to IMU frame.
-    let rotation: [[Double]]
-    /// 3×1 translation (metres) from camera origin to IMU origin, expressed in IMU frame.
-    let translation: [Double]
-    let method: String
-    /// Mean angular residual of the hand-eye equation in degrees. Lower is better.
-    let meanRotationResidualDeg: Double
-    /// Number of motion pairs used in the final solve.
-    let pairsUsed: Int
 
-    init(from objc: IMUExtrinsicsResult) {
-        rotation                 = objc.rotation.map { $0.map { $0.doubleValue } }
-        translation              = objc.translation.map { $0.doubleValue }
-        method                   = objc.method
-        meanRotationResidualDeg  = objc.meanRotationResidualDeg
-        pairsUsed                = Int(objc.pairsUsed)
-    }
-}
-
-// MARK: - Rodrigues helper (Swift)
-
-/// Convert a rotation vector (axis-angle, magnitude = angle in radians) to a 3×3 row-major matrix.
-func rodriguesMatrix(_ rvec: [Double]) -> [[Double]] {
-    let theta = (rvec[0]*rvec[0] + rvec[1]*rvec[1] + rvec[2]*rvec[2]).squareRoot()
-    guard theta > 1e-10 else { return [[1,0,0],[0,1,0],[0,0,1]] }
-    let kx = rvec[0]/theta, ky = rvec[1]/theta, kz = rvec[2]/theta
-    let c = cos(theta), s = sin(theta), t = 1 - c
-    return [
-        [t*kx*kx + c,     t*kx*ky - s*kz, t*kx*kz + s*ky],
-        [t*kx*ky + s*kz,  t*ky*ky + c,    t*ky*kz - s*kx],
-        [t*kx*kz - s*ky,  t*ky*kz + s*kx, t*kz*kz + c   ]
-    ]
-}

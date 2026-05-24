@@ -3,7 +3,8 @@ import CoreMedia
 
 struct CameraControlPanel: View {
     @ObservedObject var arManager: ARSessionManager
-    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var coordinator: CalibrationCoordinator
+    @Environment(\..dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
@@ -74,6 +75,10 @@ struct CameraControlPanel: View {
                         Text("Device limits")
                     }
                     .foregroundStyle(.secondary)
+                }
+
+                Section("IMU") {
+                    Toggle("Show IMU Readings", isOn: $coordinator.showIMUDisplay)
                 }
             }
             .navigationTitle("Camera Controls")
